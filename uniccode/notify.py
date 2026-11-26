@@ -22,6 +22,19 @@ from uniccode.models import UCEvent
 
 log = logging.getLogger("uniccode.notify")
 TG_LIMIT = 3900
+# Bot o'zi tiklanadigan qisqa uzilishlar: bir martalik bo'lsa xabar yuborilmaydi (panelda ko'rinadi),
+# bir soat ichida TRANSIENT_ALERT martadan ko'p takrorlansa - doimiy muammo, xabar yuboriladi.
+TRANSIENT = (("telegram", "Failed to fetch updates"), ("telegram", "Sleep for"), ("ai", "503"))
+TRANSIENT_WINDOW = timedelta(hours=1)
+TRANSIENT_ALERT = 10
+
+
+def is_transient(ev: UCEvent) -> bool:
+    return any(ev.source == src and part in (ev.message or "") for src, part in TRANSIENT)
+
+
+def _aware(d: datetime) -> datetime:
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
 class Notifier:
@@ -47,6 +60,14 @@ class Notifier:
             evs = (await s.execute(
                 select(UCEvent).where(UCEvent.notified.is_(False), UCEvent.level.in_(("error", "warning")))
                 .order_by(UCEvent.id).limit(30))).scalars().all()
+            quiet = [e for e in evs if is_transient(e)]
+            recent = [e for e in quiet if now - _aware(e.last_at) < TRANSIENT_WINDOW]
+            if sum(e.count for e in recent) < TRANSIENT_ALERT:
+                evs = [e for e in evs if not is_transient(e)]
+                stale = [e.id for e in quiet if e not in recent]
+                if stale:  # tiklanib ketgan uzilishlar: xabarsiz yopiladi
+                    await s.execute(update(UCEvent).where(UCEvent.id.in_(stale)).values(notified=True))
+                    await s.commit()
             if not evs:
                 return 0
             items = [{"id": e.id, "daraja": e.level, "manba": e.source, "xabar": e.message, "soni": e.count,

@@ -631,3 +631,54 @@ def test_gemini_provider_and_model_pick():
     assert ai.provider == "gemini"
     assert run(ai.explain_errors([{"xabar": "timeout"}])) == "Gemini: tarmoq uzilgan"
     assert calls[0][0] == "gemini-2.5-flash" and "timeout" in calls[0][1]
+
+
+def test_transient_network_errors_do_not_alert(tmp_path):
+    from datetime import timedelta, timezone
+    from types import SimpleNamespace
+    from sqlalchemy import select
+    from uniccode.models import UCEvent
+    from uniccode.notify import Notifier
+
+    sent = []
+
+    async def send(uid, text):
+        sent.append(text)
+
+    async def explain(items):
+        return None
+
+    cfg = SimpleNamespace(admin_ids={1}, PANEL_URL="")
+    ai = SimpleNamespace(explain_errors=explain)
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        now = datetime.now(timezone.utc)
+        n = Notifier(sm, cfg, None, ai, send)
+        async with sm() as s:
+            s.add_all([
+                UCEvent(level="error", source="telegram", message="Failed to fetch updates - reset", count=2,
+                        created_at=now, last_at=now),
+                UCEvent(level="warning", source="ai", message="AI (Gemini) server xatosi 503", count=1,
+                        created_at=now - timedelta(hours=2), last_at=now - timedelta(hours=2)),
+            ])
+            await s.commit()
+        first = await n.alert_once()                      # faqat qisqa uzilishlar: xabar yo'q
+        async with sm() as s:
+            s.add(UCEvent(level="error", source="bot", message="Kutilmagan xato: KeyError", created_at=now, last_at=now))
+            await s.commit()
+        second = await n.alert_once()                     # haqiqiy xato: yuboriladi, uzilish qo'shilmaydi
+        n._last_alert = None
+        async with sm() as s:
+            s.add(UCEvent(level="error", source="telegram", message="Sleep for 5 seconds and try again", count=9,
+                          created_at=now, last_at=now))
+            await s.commit()
+        third = await n.alert_once()                      # bir soatda 11 marta: doimiy muammo
+        async with sm() as s:
+            evs = {e.message[:12]: e.notified for e in (await s.execute(select(UCEvent))).scalars()}
+        await engine.dispose()
+        return first, second, third, evs
+    first, second, third, evs = run(go())
+    assert (first, second, third) == (0, 1, 2)
+    assert len(sent) == 2 and "KeyError" in sent[0] and "reset" not in sent[0] and "Sleep for" in sent[1]
+    assert all(evs.values())
