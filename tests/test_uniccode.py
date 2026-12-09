@@ -901,3 +901,131 @@ def test_miniapp_http_auth_roles_and_scan(tmp_path):
     assert out["scan"]["results"][0]["result"] == "ok"
     d = out["dup"]["results"][0]
     assert d["result"] == "dup" and d["by_name"] == "Aziz"
+
+
+def test_release_group_missing_finish_and_return(tmp_path):
+    from sqlalchemy import func, select
+    from uniccode import release, scan
+    from uniccode.models import UCCode, UCCodeEvent
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        async with sm() as s:
+            b1 = await generator.generate(s, [Item("899385", 5, series="T549", name="C-BYD"),
+                                              Item("812087", 2, series="F-1795")], now=NOW, global_seq=True)
+        t549, f1795 = b1.items[0].codes, b1.items[1].codes
+        out = {}
+        async with sm() as s:
+            await scan.apply(s, 10, "tayyor", [{"id": f"a{i}", "text": c} for i, c in enumerate(t549[:4] + f1795)])
+            await scan.apply(s, 11, "tayyor", [{"id": "b0", "text": t549[4]}])    # boshqa skaner
+            out["unsent"] = await release.unsent(s, 10)
+        async with sm() as s:
+            rels = await release.create(s, 10)
+            out["rels"] = [(r.article, r.konveyr, r.count, r.seq_min, r.seq_max) for r in rels]
+        async with sm() as s:
+            out["again"] = len(await release.create(s, 10))                         # ikkinchi marta - bo'sh
+            out["unsent_after"] = await release.unsent(s, 10)
+        rid = rels[0].id if rels[0].article == "899385" else rels[1].id
+        other = rels[1].id if rid == rels[0].id else rels[0].id
+        async with sm() as s:
+            d = await release.detail(s, rid)
+            out["codes"] = [c["code"] for c in d["codes"]]
+        async with sm() as s:   # 2 vipuskchi bir vaqtda
+            pass
+
+        async def fin(uid):
+            async with sm() as s:
+                return await release.finish(s, rid, uid)
+        out["finish"] = sorted(await asyncio.gather(fin(20), fin(21)))
+        async with sm() as s:
+            out["statuses"] = dict((await s.execute(select(UCCode.code, UCCode.status))).all())
+            out["vip_events"] = (await s.execute(select(func.count()).select_from(UCCodeEvent)
+                                                 .where(UCCodeEvent.action == "vipusk"))).scalar_one()
+            out["ret_done"] = await release.give_back(s, rid, 20, "x")              # vipusk qilingan - qaytmaydi
+        async with sm() as s:
+            out["ret"] = await release.give_back(s, other, 20, "Qutisi yirtilgan")
+        async with sm() as s:
+            out["unsent_ret"] = await release.unsent(s, 10)
+            v = await release.visible(s, None)
+            out["visible"] = (len(v["pending"]), sorted(r.status for r in v["recent"]))
+        await engine.dispose()
+        return out, t549, f1795
+    out, t549, f1795 = run(go())
+    s = lambda c: int(c[-8:])
+    assert out["unsent"] == 6 and out["again"] == 0 and out["unsent_after"] == 0
+    assert sorted(out["rels"]) == sorted([("899385", "T549", 4, s(t549[0]), s(t549[3])),
+                                          ("812087", "F-1795", 2, s(f1795[0]), s(f1795[1]))])
+    assert out["codes"] == t549[:4]          # boshqa skanerning kodi bu partiyaga kirmaydi
+    assert out["finish"] == [("done", 0), ("ok", 4)]
+    assert [out["statuses"][c] for c in t549] == ["vipusk"] * 4 + ["tayyor"] and out["vip_events"] == 4
+    assert out["ret_done"] == ("done", 0) and out["ret"] == ("ok", 2) and out["unsent_ret"] == 2
+    assert out["visible"] == (0, ["qaytarildi", "vipusk"])
+
+
+def test_release_missing_codes_and_miniapp_vipusk_flow(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+    from uniccode.access import SKANER, VIPUSK, Access
+    from uniccode.config import UnicSettings
+    from uniccode.miniapp import MiniApp
+    from uniccode.panel import Panel
+
+    cfg = UnicSettings(UNIC_ADMIN_IDS="1", UNIC_BOT_TOKEN="123:ABC", PANEL_URL="http://test",
+                       MINIAPP_URL="https://kod.test/app")
+    sent = []
+
+    async def send(chat_id, text, url=None):
+        sent.append((chat_id, text, url))
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        async with sm() as s:
+            res = await generator.generate(s, [Item("899385", 4, series="T549", name="C-BYD Champion")], now=NOW,
+                                           global_seq=True)
+        codes = res.items[0].codes
+        async with sm() as s:   # bo'lim (odatda 1C vidi bo'yicha dept.assign qo'yadi)
+            await s.execute(__import__("sqlalchemy").text("UPDATE uc_codes SET dept = 'chexol'"))
+            await s.commit()
+        access = Access(sm, cfg)
+        await access.refresh()
+        su = access.who(1)
+        await access.save_user(su, 50, "Aziz", "user", "chexol", [SKANER])
+        await access.save_user(su, 60, "Vali", "user", "chexol", [VIPUSK])
+        await access.save_user(su, 61, "Polik vipuskchi", "user", "polik", [VIPUSK])
+        await access.save_user(su, 62, "Chexol vipuskchi (o'chiq)", "user", "chexol", [VIPUSK])
+        await access.set_active(su, 62, False)
+        client = TestClient(TestServer(Panel(sm, cfg, access, None, None, MiniApp(sm, cfg, access, send)).app()))
+        await client.start_server()
+        h = lambda uid: {"X-Init-Data": _init_data("123:ABC", {"id": uid, "first_name": "T"})}
+        out = {}
+        try:
+            body = {"action": "tayyor", "items": [{"id": f"s{i}", "text": c} for i, c in enumerate(codes[:3])]}
+            out["scan_unsent"] = (await (await client.post("/api/scan", json=body, headers=h(50))).json())["unsent"]
+            out["me50"] = await (await client.post("/api/me", headers=h(50))).json()
+            out["scanner_list"] = (await client.post("/api/releases", headers=h(50))).status
+            created = await (await client.post("/api/release/create", headers=h(50))).json()
+            rid = created["releases"][0]["id"]
+            out["me60"] = await (await client.post("/api/me", headers=h(60))).json()
+            out["list"] = await (await client.post("/api/releases", headers=h(60))).json()
+            out["detail"] = await (await client.post("/api/release", json={"id": rid}, headers=h(60))).json()
+            out["polik_detail"] = (await client.post("/api/release", json={"id": rid}, headers=h(61))).status
+            out["no_reason"] = (await client.post("/api/release/return", json={"id": rid}, headers=h(60))).status
+            out["finish"] = await (await client.post("/api/release/finish", json={"id": rid}, headers=h(60))).json()
+            out["again"] = await (await client.post("/api/release/finish", json={"id": rid}, headers=h(60))).json()
+        finally:
+            await client.close()
+            await engine.dispose()
+        return out, codes, rid
+    out, codes, rid = run(go())
+    assert out["scan_unsent"] == 3 and out["me50"]["unsent"] == 3 and out["scanner_list"] == 403
+    assert [a["key"] for a in out["me50"]["actions"]] == ["tayyor"]
+    assert [a["key"] for a in out["me60"]["actions"]] == ["vipusk"] and out["me60"]["pending"] == 1
+    assert [r["id"] for r in out["list"]["pending"]] == [rid]
+    d = out["detail"]
+    assert [c["code"] for c in d["codes"]] == codes[:3] and [c["code"] for c in d["missing"]] == codes[3:]
+    assert d["release"]["by"] == "Aziz" and d["release"]["konveyr"] == "T549"
+    assert out["polik_detail"] == 404 and out["no_reason"] == 400
+    assert out["finish"]["result"] == "ok" and out["finish"]["count"] == 3 and out["again"]["result"] == "done"
+    # xabarlar: faqat shu bo'limning faol vipuskchisiga (tugma shu partiyani ochadi), keyin skanerga natija
+    assert [(c, u) for c, _, u in sent] == [(60, f"https://kod.test/app?r={rid}"), (50, None)]
+    assert "Konveyr T549: 899385 × 3 dona" in sent[0][1] and "skaner qildi: Aziz" in sent[0][1]
+    assert sent[1][1].startswith(f"✅ Vipusk #{rid} qabul qilindi")

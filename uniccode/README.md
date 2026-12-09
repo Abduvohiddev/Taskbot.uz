@@ -167,8 +167,16 @@ unga UNIQUE indeks qo'yilgan - takror raqam bazaga tushmaydi. Kod formati o'zgar
 ## Skanerlash Mini App
 
 Har bir kodning hayot yo'li: `yasaldi` (`/kod`) -> `tayyor` (oxirgi etap) -> `vipusk` -> `skladda`. Holat
-`uc_codes.status` da, har bir o'zgarish (kim, qachon, qayerda) `uc_code_events` da. Hozir Mini Appda oxirgi etap
-yoqilgan; vipusk va sklad keyingi bosqichlarda.
+`uc_codes.status` da, har bir o'zgarish (kim, qachon, qayerda) `uc_code_events` da. Mini Appda oxirgi etap va vipusk
+yoqilgan; sklad keyingi bosqichda.
+
+**Vipusk.** Skaner ishini tugatib "📤 Vipuskka yuborish" ni bosadi: yuborilmagan tayyor kodlari konveyr + artikul
+bo'yicha partiyalarga (`uc_releases`) bo'linadi va shu bo'limning vipuskchilariga bot xabari ketadi
+(`Konveyr T549: 899385 × 7 dona, seriya … – …, skaner qildi: …` + "📱 Mini Appda ochish"). Vipuskchi tayinlanmagan
+bo'lsa - superadminlarga. Vipuskchi Mini Appda partiyani ko'radi: kodlari, yetishmayotganlar (shu partiya kodlari
+yasalgan so'rovdagi, hali oxirgi etapdan o'tmagan kodlar), xohlasa mahsulotlarni skanerlab tekshiradi (tekshirilmagan
+va ortiqcha kodlar). "✅ Vipusk" - kodlar `vipusk` holatiga o'tadi va skanerga xabar ketadi; "↩️ Qaytarish" (sabab
+bilan) - partiya yopiladi, kodlar tayyor holicha skanerga qaytadi. Ikki vipuskchi bir vaqtda bossa - bir marta yoziladi.
 
 - Botda `/skaner` -> "📱 Skanerni ochish". Telefon kamerasi (Telegram'ning o'z QR skaneri, ketma-ket) yoki kodni
   qo'lda / qo'l skaneri bilan kiritish (Enter). To'liq kod, faqat 8 xonali seriya yoki RFID EPC (hex) taniladi.

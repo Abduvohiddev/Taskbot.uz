@@ -109,6 +109,10 @@ class Access:
     def get(self, tg_id: int) -> Optional[UCUser]:
         return self._users.get(tg_id)
 
+    def with_role(self, role: str) -> List[UCUser]:
+        """Shu ish roli berilgan faol foydalanuvchilar (masalan vipusk xabari kimga ketadi)."""
+        return [u for u in self._users.values() if u.active and role in parse_roles(u.roles)]
+
     async def save_user(self, actor: Who, tg_id: int, full_name: str, role: str, dept: Optional[str],
                         roles: Iterable[str] = ()) -> str:
         """Qo'shadi yoki yangilaydi. Xato bo'lsa sababini qaytaradi, bo'lmasa bo'sh satr."""

@@ -70,13 +70,39 @@ class UCCode(UCBase):
     # Hayot yo'li: yasaldi -> tayyor -> vipusk -> skladda (uc_code_events da kim, qachon, qayerda).
     status: Mapped[str] = mapped_column(String(16), default="yasaldi", server_default="yasaldi", nullable=False)
     status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Vipusk partiyasi: skaner "Vipuskka yuborish" ni bosganda tayyor kodlar shu partiyaga biriktiriladi.
+    release_id: Mapped[int | None] = mapped_column(ForeignKey("uc_releases.id", ondelete="SET NULL"))
 
     __table_args__ = (
         Index("ix_uc_codes_article_seq", "article", "seq"),
         Index("ix_uc_codes_unsynced", "synced", "id"),
         Index("ix_uc_codes_status", "status", "status_at"),
         Index("ux_uc_codes_gseq", "gseq", unique=True),
+        Index("ix_uc_codes_release", "release_id"),
     )
+
+
+class UCRelease(UCBase):
+    """Vipusk partiyasi: bitta konveyr va artikul bo'yicha oxirgi etapdan o'tgan kodlar. Holat: kutilmoqda ->
+    vipusk (vipuskchi tasdiqladi) yoki qaytarildi (kodlar yana skanerga, sababi bilan)."""
+    __tablename__ = "uc_releases"
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    article: Mapped[str] = mapped_column(String(16), nullable=False)
+    name: Mapped[str | None] = mapped_column(String(255))
+    konveyr: Mapped[str | None] = mapped_column(String(128))
+    dept: Mapped[str | None] = mapped_column(String(16))
+    count: Mapped[int] = mapped_column(Integer, nullable=False)
+    seq_min: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    seq_max: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="kutilmoqda", nullable=False)
+    done_by: Mapped[int | None] = mapped_column(BigInteger)
+    done_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    note: Mapped[str | None] = mapped_column(String(255))                 # qaytarish sababi
+
+    __table_args__ = (Index("ix_uc_releases_status", "status", "id"),)
 
 
 class UCCodeEvent(UCBase):

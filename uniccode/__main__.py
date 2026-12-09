@@ -5,6 +5,7 @@ import logging
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from aiohttp import web
 
 from uniccode import dept
@@ -56,8 +57,15 @@ async def main() -> None:
     async def send(chat_id: int, text: str) -> None:
         await bot.send_message(chat_id, text, parse_mode=None, disable_web_page_preview=True)
 
+    async def send_app(chat_id: int, text: str, url: str | None = None) -> None:
+        """Mini App xabarlari (vipusk partiyasi): url bo'lsa - shu partiyani ochadigan tugma bilan."""
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="📱 Mini Appda ochish", web_app=WebAppInfo(url=url))]]) if url else None
+        await bot.send_message(chat_id, text, parse_mode=None, reply_markup=kb)
+
     notifier = Notifier(sm, cfg, access, ai, send)
-    panel = Panel(sm, cfg, access, ai, notifier, MiniApp(sm, cfg, access)) if cfg.PANEL_ENABLED else None
+    miniapp = MiniApp(sm, cfg, access, send_app)
+    panel = Panel(sm, cfg, access, ai, notifier, miniapp) if cfg.PANEL_ENABLED else None
     dp = build_dispatcher(sm, cfg, sync, access, panel)
 
     async def assign_missing():
