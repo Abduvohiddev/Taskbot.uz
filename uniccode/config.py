@@ -70,6 +70,10 @@ class UnicSettings(BaseSettings):
     # Sklad bosqichi: skladlar ro'yxati (vergul bilan) va yacheyka QR matni (masalan TM_2B4, S_TM-Transit)
     UNIC_SKLADLAR: str = "TM sklad"
     UNIC_CELL_RE: str = r"^[A-Za-z]{1,5}_[A-Za-z0-9][A-Za-z0-9_-]{0,24}$"
+    # Hisobot: tayyor/vipusk holatida shuncha soatdan ko'p turgan kodlar "qotib qolgan" hisoblanadi
+    UNIC_STALE_HOURS: int = 24
+    # 1C seriya faylidagi "Годен до" = ishlab chiqarilgan sana + shuncha kun (0 = bo'sh qoldiriladi)
+    UNIC_SHELF_DAYS: int = 0
 
     # AI yordamchi (ixtiyoriy): xatolarni tushuntirib Telegram'ga yozadi va kunlik hisobot beradi.
     # Provayder: GEMINI_API_KEY bo'lsa Google Gemini, aks holda ANTHROPIC_API_KEY bo'lsa Claude.

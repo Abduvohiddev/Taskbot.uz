@@ -204,7 +204,22 @@ Skript nginx + Let's Encrypt sertifikatini sozlaydi, `.env` ga `PANEL_URL=https:
 yozadi va botni qayta ko'taradi. 80/443 portlarni Docker konteyner (boshqa saytning proksisi) egallagan bo'lsa,
 skript hech narsani o'zgartirmay to'xtaydi va qaysi konteyner ekanini ko'rsatadi.
 
+Domen hali bo'lmasa, DNS yozuvisiz ishlaydigan `sslip.io` nomidan foydalaning (IP nuqtalari tire bilan):
+`... | bash -s 170-168-6-217.sslip.io`. Keyin haqiqiy domenga o'tish uchun skriptni yangi domen bilan qayta ishga tushiring.
+
 `install.sh` har yangilashdan oldin bazaning zaxira nusxasini oladi: `/opt/uniccode/backups/` (oxirgi 10 tasi).
+
+## Ishlab chiqarish hisoboti va kod qidirish (panel)
+
+- **Ishlab chiqarish** (`/flow`): tanlangan kun bo'yicha yasaldi / oxirgi etap / vipusk / skladga - jami, konveyr,
+  artikul va ishchi kesimida; vipuskni kutayotgan partiyalar; **qotib qolganlar** - `UNIC_STALE_HOURS` (24) soatdan
+  ko'p vipusk yoki skladni kutayotgan kodlar. **⬇ Excel** - shu hisobot.
+- **1C uchun seriyalar** (`/series.xlsx`): sanalar oralig'idagi kodlar - Номер (8 xona), Вид номенклатуры, Артикул,
+  Наименование, Дата производства, Годен до (`UNIC_SHELF_DAYS` > 0 bo'lsa). 1C ga hozircha faqat fayl - yozish yo'q.
+- **Kod qidirish** (`/codes`): to'liq kod, 8 xonali seriya yoki artikul - holati, joyi, vipusk partiyasi va to'liq tarixi.
+- Kunlik hisobotga oqim raqamlari qo'shildi; `MINIAPP_URL` https bo'lsa botda "Skaner" menyu tugmasi chiqadi.
+
+Xodimlar uchun qo'llanma: [QOLLANMA.md](QOLLANMA.md).
 
 ## Testlar
 

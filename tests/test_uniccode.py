@@ -1102,3 +1102,118 @@ def test_sklad_check_and_transfer_with_place(tmp_path):
     assert out["tayyor_forbidden"] == 403
     assert out["events"] == ["TM sklad / TM_2B4"] * 2
     assert out["statuses"] == ["skladda", "skladda", "tayyor", "yasaldi"]
+
+
+def test_flow_report_stale_search_history_and_series(tmp_path):
+    import io as _io
+    from datetime import date as _date, timedelta, timezone
+    from sqlalchemy import update
+    from uniccode import catalog, flowstats, release, scan
+    from uniccode.models import UCCode
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        async with sm() as s:
+            await catalog.save_catalog(s, {"899385": ("C-BYD Champion", None, "Nakidka Individual"),
+                                           "812087": ("C-N3-150/Palma", None, "Cardinar Chexol")})
+            r = await generator.generate(s, [Item("899385", 4, series="T549"), Item("812087", 3, series="F-1795")],
+                                         global_seq=True, user_id=5, username="kodchi")
+            old = await generator.generate(s, [Item("899385", 1)], now=NOW)            # eski (har artikul) kod
+        a, b = r.items[0].codes, r.items[1].codes
+        async with sm() as s:
+            await scan.apply(s, 10, "tayyor", [{"id": x, "text": x} for x in a + b[:2]])
+            rel = [x for x in await release.create(s, 10) if x.article == "899385"][0]
+            await release.finish(s, rel.id, 20)
+            await scan.apply(s, 30, "skladda", [{"id": "s" + x, "text": x} for x in a[:3]], place="TM sklad / TM_2B4")
+            # 812087 tayyor kodlari 2 kun oldin tayyor bo'lgan - qotib qolgan
+            await s.execute(update(UCCode).where(UCCode.code.in_(b[:2])).values(
+                status_at=(datetime.now(timezone.utc) - timedelta(days=2)).replace(tzinfo=None)))
+            await s.commit()
+        today = datetime.now(TZ).date()
+        async with sm() as s:
+            rep = await flowstats.day_report(s, "Asia/Tashkent", today)
+            other_day = await flowstats.day_report(s, "Asia/Tashkent", today - timedelta(days=5))
+            found_code = await flowstats.search(s, a[0])
+            found_seq = await flowstats.search(s, a[0][-8:])
+            found_art = await flowstats.search(s, "899385")
+            hist = await flowstats.history(s, found_code[0].id)
+            places = await flowstats.where(s, [c.id for c in found_art])
+            series = await flowstats.series_rows(s, "Asia/Tashkent", today, today, shelf_days=365)
+            series_all = await flowstats.series_rows(s, "Asia/Tashkent", _date(2026, 1, 1), today, only_global=False)
+        await engine.dispose()
+        return rep, other_day, found_code, found_seq, found_art, hist, places, series, series_all, a, b, rel
+    rep, other_day, found_code, found_seq, found_art, hist, places, series, series_all, a, b, rel = run(go())
+    assert rep["jami"] == {"yasaldi": 7, "tayyor": 6, "vipusk": 4, "skladda": 3}
+    assert other_day["jami"] == {"yasaldi": 0, "tayyor": 0, "vipusk": 0, "skladda": 0}
+    k = {r["konveyr"]: r for r in rep["konveyr"]}
+    assert (k["T549"]["tayyor"], k["T549"]["vipusk"], k["T549"]["skladda"], k["F-1795"]["tayyor"]) == (4, 4, 3, 2)
+    assert {r["user_id"]: (r["tayyor"], r["vipusk"], r["skladda"]) for r in rep["ishchi"]} == \
+        {10: (6, 0, 0), 20: (0, 4, 0), 30: (0, 0, 3)}
+    assert [(r["holat"], r["artikul"], r["soni"]) for r in rep["qotib_qolgan"]] == [("tayyor", "812087", 2)]
+    assert rep["artikul"][0]["nomi"] == "C-BYD Champion"
+    assert len(found_code) == 1 and len(found_seq) == 1 and len(found_art) == 5
+    assert [e.action for e in hist["events"]] == ["tayyor", "vipusk", "skladda"]
+    assert hist["place"] == "TM sklad / TM_2B4" and hist["release"].id == rel.id and hist["batch"].username == "kodchi"
+    assert sorted(places.values()) == ["TM sklad / TM_2B4"] * 3
+    assert [x[0] for x in series] == [c[-8:] for c in sorted(a + b, key=lambda c: c[-8:])]
+    assert series[0][1] in ("Nakidka Individual", "Cardinar Chexol") and series[0][5] == series[0][4] + timedelta(days=365)
+    assert len(series_all) == 8                                    # eski kod ham (only_global=False)
+    xlsx = flowstats.series_xlsx(series)
+    ws = openpyxl.load_workbook(_io.BytesIO(xlsx)).active
+    assert [c.value for c in ws[1]] == ["Номер", "Вид номенклатуры", "Артикул", "Наименование", "Дата производства",
+                                         "Годен до"]
+    assert ws["A2"].value == series[0][0] and isinstance(ws["A2"].value, str)
+
+
+def test_panel_flow_codes_and_excel_pages(tmp_path):
+    import io as _io
+    import re as _re
+    from aiohttp.test_utils import TestClient, TestServer
+    from uniccode import scan
+    from uniccode.access import Access
+    from uniccode.config import UnicSettings
+    from uniccode.panel import Panel
+
+    cfg = UnicSettings(UNIC_ADMIN_IDS="1", UNIC_BOT_TOKEN="t", PANEL_URL="http://test")
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        async with sm() as s:
+            r = await generator.generate(s, [Item("899385", 3, series="T549")], global_seq=True)
+            await scan.apply(s, 1, "tayyor", [{"id": "x", "text": r.items[0].codes[0]}])
+        access = Access(sm, cfg)
+        await access.refresh()
+        panel = Panel(sm, cfg, access, None, None)
+        client = TestClient(TestServer(panel.app()))
+        await client.start_server()
+        out = {}
+        try:
+            out["anon"] = (await client.get("/flow")).status
+            rr = await client.get(panel.issue_login(1).replace("http://test", ""), allow_redirects=False)
+            client.session.cookie_jar.update_cookies(rr.cookies)
+            out["flow"] = await (await client.get("/flow")).text()
+            out["codes_one"] = await (await client.get(f"/codes?q={r.items[0].codes[0]}")).text()
+            out["codes_art"] = await (await client.get("/codes?q=899385")).text()
+            out["codes_none"] = await (await client.get("/codes?q=salom")).text()
+            x = await client.get("/flow.xlsx")
+            out["xlsx"] = (x.status, x.headers.get("Content-Disposition", ""), await x.read())
+            today = datetime.now(TZ).date().isoformat()
+            y = await client.get(f"/series.xlsx?from={today}&to={today}")
+            out["series"] = (y.status, await y.read())
+            out["series_bad"] = (await client.get("/series.xlsx?from=2026-02-01&to=2026-01-01")).status
+        finally:
+            await client.close()
+            await engine.dispose()
+        return out, r.items[0].codes
+    out, codes = run(go())
+    assert out["anon"] == 401
+    assert "Ishlab chiqarish" in out["flow"] and "Konveyr bo" in out["flow"] and "T549" in out["flow"]
+    assert "Tarix" in out["codes_one"] and "tayyor (oxirgi etap)" in out["codes_one"] and "umumiy hisoblagich" in out["codes_one"]
+    assert len(_re.findall(r"/codes\?q=899385CA", out["codes_art"])) == 3 and "Topilmadi" in out["codes_none"]
+    status, disp, data = out["xlsx"]
+    wb = openpyxl.load_workbook(_io.BytesIO(data))
+    assert status == 200 and "Ishlab_chiqarish_" in disp
+    assert wb.sheetnames == ["Xulosa", "Konveyr", "Artikul", "Ishchilar", "Qotib qolgan"]
+    assert [c.value for c in wb["Konveyr"][2]] == ["T549", 3, 1, 0, 0]
+    ws = openpyxl.load_workbook(_io.BytesIO(out["series"][1])).active
+    assert out["series"][0] == 200 and ws.max_row == 4 and out["series_bad"] == 400

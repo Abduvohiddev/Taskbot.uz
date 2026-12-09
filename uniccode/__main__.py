@@ -5,7 +5,7 @@ import logging
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, WebAppInfo
 from aiohttp import web
 
 from uniccode import dept
@@ -88,6 +88,13 @@ async def main() -> None:
         await web.TCPSite(runner, "0.0.0.0", cfg.PANEL_PORT).start()
         log.info("Admin panel: %s (port %s)", cfg.PANEL_URL or "PANEL_URL yo'q", cfg.PANEL_PORT)
     log.info("AI yordamchi: %s", f"yoqilgan - {ai.label}" if ai.enabled else "o'chiq (GEMINI_API_KEY yo'q)")
+    if cfg.MINIAPP_URL.startswith("https://"):
+        try:   # chat pastidagi menyu tugmasi Mini Appni ochadi (/skaner yozmasdan)
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Skaner", web_app=WebAppInfo(
+                url=cfg.MINIAPP_URL)))
+            log.info("Mini App: %s", cfg.MINIAPP_URL)
+        except Exception as e:
+            log.warning("Mini App menyu tugmasi o'rnatilmadi: %s", e)
     try:
         await dp.start_polling(bot)
     finally:

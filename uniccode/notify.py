@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from uniccode import stats
+from uniccode import flowstats, stats
 from uniccode.access import ADMIN, DEPT_NAMES, Access
 from uniccode.ai import AI
 from uniccode.config import UnicSettings
@@ -101,12 +101,23 @@ class Notifier:
             if dept not in texts:
                 async with self.sm() as s:
                     data = await stats.dashboard(s, self.cfg.UNIC_TZ, dept, days=30)
+                    today = datetime.now(ZoneInfo(self.cfg.UNIC_TZ)).date()
+                    flow = await flowstats.day_report(s, self.cfg.UNIC_TZ, today, dept, self.cfg.UNIC_STALE_HOURS)
                 data.pop("kunlik", None)
+                stale = sum(r["soni"] for r in flow["qotib_qolgan"])
+                f = flow["jami"]
+                data["ishlab_chiqarish_bugun"] = {**f, "vipusk_kutayotgan_partiyalar": flow["vipusk_kutilmoqda"],
+                                                  "qotib_qolgan_kodlar": stale,
+                                                  "konveyrlar": flow["konveyr"][:10]}
                 scope = DEPT_NAMES.get(dept, dept)
                 ai_text = await self.ai.daily_report(data, f"bo'lim: {scope}")
                 t = data["jami"]
                 plain = (f"Bugun: {t['bugun']} ta kod, 7 kunda: {t['7_kun']}, 30 kunda: {t['30_kun']}. "
                          f"Xatolar (24 soat): {data['xatolar_24_soat']}. Sheets'ga kutilmoqda: {data['sheets_kutilmoqda']}.")
+                if any(f[a] for a in flowstats.ACTIONS) or stale:
+                    plain += (f"\nOqim bugun: oxirgi etap {f['tayyor']}, vipusk {f['vipusk']}, skladga {f['skladda']}. "
+                              f"Vipusk kutayotgan partiyalar: {flow['vipusk_kutilmoqda']}. "
+                              f"Qotib qolgan kodlar: {stale}.")
                 texts[dept] = f"📊 Kunlik hisobot — {scope} ({data['sana']})\n\n" + (ai_text or plain)
                 async with self.sm() as s:
                     s.add(UCEvent(level="info", source="hisobot", message=f"Kunlik hisobot: {scope}",

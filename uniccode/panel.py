@@ -10,19 +10,23 @@ import hmac
 import logging
 import secrets
 import time
+from datetime import date, datetime, timedelta
 from html import escape
+from zoneinfo import ZoneInfo
 from typing import Dict, Optional, Tuple
 
 from aiohttp import web
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from uniccode import stats
+from uniccode import flowstats, stats
 from uniccode.access import ADMIN, DEPT_NAMES, DEPTS, ROLE_NAMES, USER, WORK_ROLES, Access, Who, parse_roles
 from uniccode.ai import AI
 from uniccode.config import UnicSettings
 from uniccode.generator import to_local
 from uniccode.models import UCEvent
+from uniccode.release import STATUS_NAMES as REL_NAMES
+from uniccode.scan import STATUS_NAMES
 
 log = logging.getLogger("uniccode.panel")
 COOKIE = "ucs"
@@ -72,6 +76,8 @@ class Panel:
             web.post("/users/{id}/toggle", self.users_toggle), web.post("/users/{id}/delete", self.users_delete),
             web.get("/errors", self.errors), web.post("/errors/{id}/ai", self.errors_ai),
             web.get("/reports", self.reports), web.post("/reports/run", self.reports_run),
+            web.get("/flow", self.flow), web.get("/flow.xlsx", self.flow_xlsx), web.get("/series.xlsx", self.series_xlsx),
+            web.get("/codes", self.codes),
         ])
         if self.miniapp:
             app.add_routes(self.miniapp.routes())
@@ -307,6 +313,130 @@ class Panel:
         await self.notifier.daily_report()
         raise web.HTTPFound("/reports")
 
+    # ------------------------------------------------------------------ ishlab chiqarish oqimi
+    def _day(self, request) -> date:
+        try:
+            return date.fromisoformat(request.query.get("d", ""))
+        except ValueError:
+            return datetime.now(ZoneInfo(self.cfg.UNIC_TZ)).date()
+
+    async def flow(self, request):
+        who: Who = request["who"]
+        day = self._day(request)
+        async with self.sm() as s:
+            rep = await flowstats.day_report(s, self.cfg.UNIC_TZ, day, who.scope, self.cfg.UNIC_STALE_HOURS)
+        t = rep["jami"]
+        n = lambda v: f"{v:,}".replace(",", " ")      # noqa: E731
+        kpis = "".join(f"<div class='kpi'><span>{lbl}</span><b>{n(v)}</b></div>" for lbl, v in (
+            ("Yasaldi", t["yasaldi"]), ("Oxirgi etap", t["tayyor"]), ("Vipusk", t["vipusk"]),
+            ("Skladga", t["skladda"]), ("Vipusk kutmoqda (partiya)", rep["vipusk_kutilmoqda"])))
+        stage = lambda r: "".join(f"<td class='n'>{r[s] or ''}</td>" for s in flowstats.STAGES)   # noqa: E731
+        konv = "".join(f"<tr><td>{escape(r['konveyr'])}</td>{stage(r)}</tr>" for r in rep["konveyr"]) \
+            or "<tr><td colspan=5>Bu kunda harakat yo'q</td></tr>"
+        arts = "".join(f"<tr><td><a href='/codes?q={escape(r['artikul'])}'>{escape(r['artikul'])}</a></td>"
+                       f"<td>{escape(r['nomi'])}</td>{stage(r)}</tr>" for r in rep["artikul"][:100]) \
+            or "<tr><td colspan=6>—</td></tr>"
+        users = "".join(f"<tr><td>{escape(self._uname(r['user_id']))}</td>"
+                        + "".join(f"<td class='n'>{r[a] or ''}</td>" for a in flowstats.ACTIONS) + "</tr>"
+                        for r in rep["ishchi"]) or "<tr><td colspan=4>—</td></tr>"
+        stale = "".join(
+            f"<tr><td>{STATUS_NAMES.get(r['holat'])}</td><td>{r['nima_kutilmoqda']}</td><td>{escape(r['konveyr'])}</td>"
+            f"<td><a href='/codes?q={escape(r['artikul'])}'>{escape(r['artikul'])}</a></td><td class='n'>{r['soni']}</td>"
+            f"<td>{escape(r['seriya'])}</td><td>{r['eng_eski'].strftime('%d.%m %H:%M') if r['eng_eski'] else ''}</td></tr>"
+            for r in rep["qotib_qolgan"]) or "<tr><td colspan=7 class='ok'>Qotib qolgan kod yo'q</td></tr>"
+        prev, nxt = (day - timedelta(days=1)).isoformat(), (day + timedelta(days=1)).isoformat()
+        start = (day - timedelta(days=6)).isoformat()
+        th = "".join(f"<th class='n'>{h}</th>" for h in ("Yasaldi", "Tayyor", "Vipusk", "Skladda"))
+        body = f"""<div class='tabs'><a href='/flow?d={prev}'>← {prev[8:]}.{prev[5:7]}</a><a class='on'>{day:%d.%m.%Y}</a>
+<a href='/flow?d={nxt}'>{nxt[8:]}.{nxt[5:7]} →</a><a href='/flow.xlsx?d={day}'>⬇ Excel</a></div>
+<div class='kpis'>{kpis}</div>
+<div class='grid'>
+  <div class='card'><h3>Konveyr bo'yicha</h3><table><tr><th>Konveyr</th>{th}</tr>{konv}</table></div>
+  <div class='card'><h3>Ishchilar</h3><table><tr><th>Kim</th><th class='n'>Tayyor</th><th class='n'>Vipusk</th><th class='n'>Skladda</th></tr>{users}</table></div>
+  <div class='card wide'><h3>Qotib qolganlar ({self.cfg.UNIC_STALE_HOURS} soatdan ko'p kutayotgan, hozirgi holat)</h3>
+    <table><tr><th>Holat</th><th>Kutilmoqda</th><th>Konveyr</th><th>Artikul</th><th class='n'>Soni</th><th>Seriya</th><th>Eng eski</th></tr>{stale}</table></div>
+  <div class='card wide'><h3>Artikul bo'yicha</h3><table><tr><th>Artikul</th><th>Nomi</th>{th}</tr>{arts}</table></div>
+  <div class='card wide'><h3>1C uchun seriyalar (Excel)</h3>
+    <form method='get' action='/series.xlsx' class='row'>
+      <label>Dan<input type='date' name='from' value='{start}'></label><label>Gacha<input type='date' name='to' value='{day}'></label>
+      <button class='primary'>⬇ Seriyalar Excel</button></form>
+    <p class='muted'>Номер (8 xona), Вид номенклатуры, Артикул, Наименование, Дата производства, Годен до — shu kunlarda
+    umumiy hisoblagich bilan yasalgan kodlar, har bir vidda raqam bir marta.</p></div>
+</div>"""
+        return self._page(who, "Ishlab chiqarish", body, active="/flow", request=request)
+
+    async def flow_xlsx(self, request):
+        who: Who = request["who"]
+        day = self._day(request)
+        async with self.sm() as s:
+            rep = await flowstats.day_report(s, self.cfg.UNIC_TZ, day, who.scope, self.cfg.UNIC_STALE_HOURS)
+        data = flowstats.report_xlsx(rep, self._uname)
+        return web.Response(body=data, headers={
+            "Content-Disposition": f"attachment; filename=Ishlab_chiqarish_{day:%d-%m-%Y}.xlsx"},
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    async def series_xlsx(self, request):
+        who: Who = request["who"]
+        try:
+            start = date.fromisoformat(request.query.get("from", ""))
+            end = date.fromisoformat(request.query.get("to", ""))
+        except ValueError:
+            raise web.HTTPBadRequest(text="Sana noto'g'ri")
+        if end < start or (end - start).days > 366:
+            raise web.HTTPBadRequest(text="Oraliq noto'g'ri (ko'pi bilan 1 yil)")
+        async with self.sm() as s:
+            rows = await flowstats.series_rows(s, self.cfg.UNIC_TZ, start, end, who.scope, self.cfg.UNIC_SHELF_DAYS)
+        return web.Response(body=flowstats.series_xlsx(rows), headers={
+            "Content-Disposition": f"attachment; filename=Seriyalar_1C_{start:%d-%m-%Y}_{end:%d-%m-%Y}.xlsx"},
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    async def codes(self, request):
+        who: Who = request["who"]
+        q = request.query.get("q", "").strip()[:64]
+        form = (f"<form method='get' action='/codes' class='row card'><label>Kod, 8 xonali seriya yoki artikul"
+                f"<input name='q' value='{escape(q)}' autofocus placeholder='899385CA091210037699'></label>"
+                f"<button class='primary'>Qidirish</button></form>")
+        if not q:
+            return self._page(who, "Kod qidirish", form + "<p class='muted'>Kod qayerda va kim qachon nima qilgani: "
+                              "QR dagi to'liq kodni, 8 xonali seriyani yoki artikulni kiriting.</p>",
+                              active="/codes", request=request)
+        async with self.sm() as s:
+            found = await flowstats.search(s, q, who.scope)
+            if len(found) == 1:
+                h = await flowstats.history(s, found[0].id)
+            else:
+                places = await flowstats.where(s, [c.id for c in found])
+        if not found:
+            return self._page(who, "Kod qidirish", form + "<div class='msg bad'>Topilmadi</div>", active="/codes",
+                              request=request)
+        if len(found) > 1:
+            rows = "".join(f"<tr><td><a href='/codes?q={escape(c.code)}'>{escape(c.code)}</a></td><td>{escape(c.article)}</td>"
+                           f"<td>{escape(c.series or '')}</td><td>{STATUS_NAMES.get(c.status, c.status)}</td>"
+                           f"<td>{escape(places.get(c.id, ''))}</td><td>{self._local(c.status_at or c.created_at)}</td></tr>"
+                           for c in found)
+            body = (form + f"<div class='card'><h3>{len(found)} ta kod{' (oxirgi 200 tasi)' if len(found) >= 200 else ''}"
+                    f"</h3><table><tr><th>Kod</th><th>Artikul</th><th>Konveyr</th><th>Holat</th><th>Joy</th>"
+                    f"<th>Oxirgi o'zgarish</th></tr>{rows}</table></div>")
+            return self._page(who, "Kod qidirish", body, active="/codes", request=request)
+        c, ev = h["code"], h["events"]
+        rel = h["release"]
+        info = [("Kod", c.code), ("Artikul", c.article), ("Nomi", c.name or (h["product"].name if h["product"] else "")),
+                ("Vid", h["product"].vid if h["product"] else ""), ("Konveyr", c.series or ""), ("Mashina", c.machine or ""),
+                ("Seriya (8 xona)", str(c.seq) + (" · umumiy hisoblagich" if c.gseq else "")),
+                ("Hozirgi holat", STATUS_NAMES.get(c.status, c.status)), ("Joy", h["place"] or "—"),
+                ("Vipusk partiyasi", f"#{rel.id} · {REL_NAMES.get(rel.status, rel.status)}" if rel else "—")]
+        rows = "".join(f"<tr><th>{k}</th><td>{escape(str(v or '—'))}</td></tr>" for k, v in info)
+        made = (f"<tr><td>{self._local(c.created_at)}</td><td>yasaldi</td><td>"
+                f"{escape(self._uname(h['batch'].user_id, h['batch'].username) if h['batch'] else c.source)}</td>"
+                f"<td>{escape(c.note or '')}</td></tr>")
+        hist = "".join(f"<tr><td>{self._local(e.at)}</td><td>{STATUS_NAMES.get(e.action, e.action)}</td>"
+                       f"<td>{escape(self._uname(e.user_id))}</td><td>{escape(e.place or e.batch or '')}</td></tr>"
+                       for e in ev)
+        body = (form + f"<div class='grid'><div class='card'><h3>Kod</h3><table>{rows}</table></div>"
+                f"<div class='card'><h3>Tarix</h3><table><tr><th>Qachon</th><th>Nima</th><th>Kim</th><th>Qayerda</th></tr>"
+                f"{made}{hist}</table></div></div>")
+        return self._page(who, "Kod qidirish", body, active="/codes", request=request)
+
     # ------------------------------------------------------------------ dizayn
     def _hidden(self, request) -> str:
         return f"<input type='hidden' name='csrf' value='{self._csrf(request)}'>"
@@ -314,7 +444,8 @@ class Panel:
     def _page(self, who: Optional[Who], title: str, body: str, active: str = "", request=None, status=200):
         nav = ""
         if who:
-            links = [("/", "Dashboard"), ("/users", "Foydalanuvchilar"), ("/errors", "Xatolar"), ("/reports", "AI hisobotlar")]
+            links = [("/", "Dashboard"), ("/flow", "Ishlab chiqarish"), ("/codes", "Kod qidirish"),
+                     ("/users", "Foydalanuvchilar"), ("/errors", "Xatolar"), ("/reports", "AI hisobotlar")]
             nav = "<nav>" + "".join(f"<a class='{'on' if active == h else ''}' href='{h}'>{n}</a>" for h, n in links) + \
                   f"<span class='me'>{escape(ROLE_NAMES[who.role])}{' · ' + DEPT_NAMES[who.dept] if who.dept else ''}" \
                   f" · <a href='/logout'>Chiqish</a></span></nav>"
@@ -381,7 +512,7 @@ main{max-width:1200px;margin:0 auto;padding:16px}h1{font-size:22px;margin:4px 0 
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin-bottom:6px}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--muted);font-weight:600}td.n{text-align:right;font-variant-numeric:tabular-nums}tr.off td{opacity:.5}
+th{color:var(--muted);font-weight:600}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}tr.off td{opacity:.5}
 .tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}.tabs a{padding:6px 12px;border:1px solid var(--line);border-radius:999px;
 color:var(--fg);text-decoration:none;background:var(--card)}.tabs a.on{background:var(--acc);border-color:var(--acc);color:#fff}
 .status{margin:0;padding-left:18px}.status .ok{color:var(--good)}a{color:var(--acc)}
