@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from uniccode import stats
-from uniccode.access import ADMIN, DEPT_NAMES, DEPTS, ROLE_NAMES, USER, Access, Who
+from uniccode.access import ADMIN, DEPT_NAMES, DEPTS, ROLE_NAMES, USER, WORK_ROLES, Access, Who, parse_roles
 from uniccode.ai import AI
 from uniccode.config import UnicSettings
 from uniccode.generator import to_local
@@ -31,8 +31,9 @@ LOGIN_TTL = 600
 
 
 class Panel:
-    def __init__(self, sm: async_sessionmaker, cfg: UnicSettings, access: Access, ai: AI, notifier=None):
+    def __init__(self, sm: async_sessionmaker, cfg: UnicSettings, access: Access, ai: AI, notifier=None, miniapp=None):
         self.sm, self.cfg, self.access, self.ai, self.notifier = sm, cfg, access, ai, notifier
+        self.miniapp = miniapp
         self._logins: Dict[str, Tuple[int, float]] = {}
 
     # ------------------------------------------------------------------ kirish
@@ -72,11 +73,13 @@ class Panel:
             web.get("/errors", self.errors), web.post("/errors/{id}/ai", self.errors_ai),
             web.get("/reports", self.reports), web.post("/reports/run", self.reports_run),
         ])
+        if self.miniapp:
+            app.add_routes(self.miniapp.routes())
         return app
 
     @web.middleware
     async def _auth(self, request: web.Request, handler):
-        if request.path in ("/login", "/health"):
+        if request.path in ("/login", "/health", "/app") or request.path.startswith("/api/"):  # Mini App: initData
             return await handler(request)
         who = self.access.who(self._session_uid(request.cookies.get(COOKIE)))
         if not who or not who.can_panel:
@@ -177,6 +180,7 @@ class Panel:
                         f"{self._hidden(request)}<button class='danger'>Delete</button></form>")
             rows.append(f"<tr class='{'' if u.active else 'off'}'><td>{u.tg_id}</td><td>{escape(u.full_name)}</td>"
                         f"<td>{ROLE_NAMES.get(u.role, u.role)}</td><td>{DEPT_NAMES.get(u.dept, u.dept)}</td>"
+                        f"<td>{', '.join(WORK_ROLES[r] for r in WORK_ROLES if r in parse_roles(u.roles)) or '—'}</td>"
                         f"<td>{'faol' if u.active else 'o‘chiq'}</td><td class='acts'>{acts}</td></tr>")
         supers = ", ".join(str(i) for i in sorted(self.cfg.admin_ids)) or "—"
         if who.is_super:
@@ -187,6 +191,8 @@ class Panel:
             role_opts = f"<option value='{USER}'>Foydalanuvchi</option>"
             dept_opts = f"<option value='{who.dept}'>{DEPT_NAMES[who.dept]}</option>"
         note = f"<div class='msg {'good' if ok else 'bad'}'>{escape(msg)}</div>" if msg else ""
+        role_boxes = "".join(f"<label class='chk'><input type='checkbox' name='roles' value='{k}'> {escape(v)}</label>"
+                             for k, v in WORK_ROLES.items())
         body = f"""{note}
 <div class='card'><h3>Foydalanuvchi qo'shish yoki o'zgartirish</h3>
 <form method='post' action='/users' class='row'>{self._hidden(request)}
@@ -194,13 +200,14 @@ class Panel:
   <label>Ism<input name='full_name' required maxlength='128' placeholder='Ism Familiya'></label>
   <label>Rol<select name='role'>{role_opts}</select></label>
   <label>Bo'lim<select name='dept'>{dept_opts}</select></label>
+  <fieldset class='roles'><legend>Mini App (skanerlash)</legend>{role_boxes}</fieldset>
   <button class='primary'>Saqlash</button>
 </form>
 <p class='muted'>ID ni bilish uchun xodim botga istalgan xabar yozadi - bot unga ID'sini ko'rsatadi.
 {f"Superadminlar (.env): {supers}" if who.is_super else ""}</p></div>
 <div class='card'><h3>Foydalanuvchilar</h3>
-<table><tr><th>ID</th><th>Ism</th><th>Rol</th><th>Bo'lim</th><th>Holat</th><th></th></tr>
-{''.join(rows) or "<tr><td colspan=6>Hali yo'q</td></tr>"}</table></div>"""
+<table><tr><th>ID</th><th>Ism</th><th>Rol</th><th>Bo'lim</th><th>Mini App</th><th>Holat</th><th></th></tr>
+{''.join(rows) or "<tr><td colspan=7>Hali yo'q</td></tr>"}</table></div>"""
         return self._page(who, "Foydalanuvchilar", body, active="/users", request=request)
 
     async def users_save(self, request):
@@ -213,7 +220,7 @@ class Panel:
         dept = f.get("dept") or None
         if dept not in (None, *DEPTS):
             dept = None
-        err = await self.access.save_user(who, tg_id, str(f.get("full_name", "")), role, dept)
+        err = await self.access.save_user(who, tg_id, str(f.get("full_name", "")), role, dept, f.getall("roles", []))
         if not err:
             log.info("Foydalanuvchi saqlandi: %s (%s, %s) - %s", tg_id, role, dept, who.tg_id)
         return await self.users(request, err or "Saqlandi.", ok=not err)
@@ -384,7 +391,10 @@ button{font:inherit;padding:7px 12px;border:1px solid var(--line);border-radius:
 button.primary{background:var(--acc);border-color:var(--acc);color:#fff}button.danger{color:var(--bad)}
 td.acts{display:flex;gap:6px}td form{display:inline}
 .msg{padding:10px 14px;border-radius:10px;margin-bottom:14px;border:1px solid var(--line)}.msg.good{color:var(--good)}.msg.bad{color:var(--bad)}
-.muted{color:var(--muted);font-size:13px}.lvl{font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid currentColor}
+.muted{color:var(--muted);font-size:13px}
+fieldset.roles{border:1px solid var(--line);border-radius:8px;padding:4px 10px;display:flex;gap:12px;flex-wrap:wrap}
+fieldset.roles legend{font-size:12px;color:var(--muted)}label.chk{flex-direction:row;align-items:center;gap:6px;color:var(--fg)}
+label.chk input{min-width:0;width:auto}.lvl{font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid currentColor}
 .lvl.error{color:var(--bad)}.lvl.warning{color:var(--warn)}.lvl.info{color:var(--muted)}
 .ai{white-space:pre-wrap;margin-top:6px;padding:8px 10px;border-left:3px solid var(--acc);background:var(--bg);border-radius:6px}
 pre{white-space:pre-wrap;font-size:12px;max-height:300px;overflow:auto}

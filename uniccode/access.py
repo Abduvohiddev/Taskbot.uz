@@ -5,10 +5,12 @@ Kim botdan foydalana oladi va panelda nimani ko'radi.
 - admin: panelda qo'shilgan bo'lim admini (chexol yoki polik) - o'z bo'limi dashboardi va o'z bo'limiga
   oddiy foydalanuvchi qo'shishi mumkin.
 - user: botda kod yasaydi.
+Qo'shimcha ish rollari (bir odamda bir nechtasi bo'lishi mumkin) - Mini Appda nima qila olishi:
+skaner (oxirgi etap: tayyor), vipuskchi (vipusk), skladchi (skladga o'tkazish). Superadmin hammasini qila oladi.
 Ro'yxat xotirada saqlanadi va har o'zgarishda (va har daqiqada) bazadan yangilanadi.
 """
-from dataclasses import dataclass
-from typing import Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Dict, FrozenSet, Iterable, List, Optional
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -20,6 +22,17 @@ SUPER, ADMIN, USER = "superadmin", "admin", "user"
 DEPTS = ("chexol", "polik")
 DEPT_NAMES = {"chexol": "Chexol", "polik": "Polik", None: "Hammasi"}
 ROLE_NAMES = {SUPER: "Superadmin", ADMIN: "Bo'lim admini", USER: "Foydalanuvchi"}
+SKANER, VIPUSK, SKLAD = "skaner", "vipuskchi", "skladchi"
+WORK_ROLES = {SKANER: "Skaner (oxirgi etap)", VIPUSK: "Vipuskchi", SKLAD: "Skladchi"}
+ACTION_ROLE = {"tayyor": SKANER, "vipusk": VIPUSK, "skladda": SKLAD}
+
+
+def parse_roles(value: Optional[str]) -> FrozenSet[str]:
+    return frozenset(r for r in (value or "").replace(" ", "").split(",") if r in WORK_ROLES)
+
+
+def join_roles(roles: Iterable[str]) -> str:
+    return ",".join(r for r in WORK_ROLES if r in set(roles))
 
 
 @dataclass
@@ -28,6 +41,11 @@ class Who:
     role: str
     dept: Optional[str] = None
     name: str = ""
+    roles: FrozenSet[str] = field(default_factory=frozenset)
+
+    def can(self, action: str) -> bool:
+        """Mini Appdagi amalga (tayyor / vipusk / skladda) ruxsat bormi."""
+        return self.is_super or ACTION_ROLE.get(action) in self.roles
 
     @property
     def is_super(self) -> bool:
@@ -61,7 +79,7 @@ class Access:
             return Who(uid, SUPER)
         u = self._users.get(uid)
         if u is not None:
-            return Who(uid, u.role, u.dept, u.full_name) if u.active else None
+            return Who(uid, u.role, u.dept, u.full_name, parse_roles(u.roles)) if u.active else None
         if uid in self.cfg.allowed_ids:
             return Who(uid, USER)
         if not self.cfg.allowed_ids and not self._users:   # hech kim sozlanmagan: ochiq rejim (eski xatti-harakat)
@@ -91,7 +109,8 @@ class Access:
     def get(self, tg_id: int) -> Optional[UCUser]:
         return self._users.get(tg_id)
 
-    async def save_user(self, actor: Who, tg_id: int, full_name: str, role: str, dept: Optional[str]) -> str:
+    async def save_user(self, actor: Who, tg_id: int, full_name: str, role: str, dept: Optional[str],
+                        roles: Iterable[str] = ()) -> str:
         """Qo'shadi yoki yangilaydi. Xato bo'lsa sababini qaytaradi, bo'lmasa bo'sh satr."""
         if tg_id in self.cfg.admin_ids:
             return "Bu ID superadmin (.env da) - panelda o'zgartirilmaydi."
@@ -106,6 +125,7 @@ class Access:
                 u = UCUser(tg_id=tg_id, added_by=actor.tg_id)
                 s.add(u)
             u.full_name, u.role, u.dept, u.active = full_name.strip()[:128], role, dept, True
+            u.roles = join_roles(roles)
             await s.commit()
         await self.refresh()
         return ""

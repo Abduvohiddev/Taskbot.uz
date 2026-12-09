@@ -74,6 +74,17 @@ command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: acti
 chown -R 1000:1000 $BASE/secrets 2>/dev/null || true
 chmod 700 $BASE/secrets
 
+# Yangilashdan oldin bazaning zaxira nusxasi (yangi versiya bazaga ustun/jadval qo'shishi mumkin).
+# Zaxira olinmasa yangilash to'xtaydi. Oxirgi 10 tasi saqlanadi.
+if docker ps --format '{{.Names}}' | grep -qx 'uniccode-db-1'; then
+  mkdir -p $BASE/backups && chmod 700 $BASE/backups
+  BK=$BASE/backups/uniccode_$(date +%Y%m%d_%H%M%S).sql.gz
+  docker exec uniccode-db-1 pg_dump -U uniccode uniccode | gzip > "$BK" \
+    || { rm -f "$BK"; echo "XATO: baza zaxirasi olinmadi - yangilash to'xtatildi"; exit 1; }
+  echo ">> Baza zaxirasi: $BK ($(du -h "$BK" | cut -f1))"
+  ls -1t $BASE/backups/uniccode_*.sql.gz | tail -n +11 | xargs -r rm -f
+fi
+
 cd $SRC/uniccode/deploy
 docker compose -p uniccode --env-file $ENVF up -d --build
 sleep 8

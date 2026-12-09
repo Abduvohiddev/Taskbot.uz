@@ -14,6 +14,7 @@ from uniccode.bot import build_dispatcher, onec_sync_forever
 from uniccode.config import unic_settings as cfg
 from uniccode.db import init_db, make_engine, make_sessionmaker
 from uniccode.events import DBLogHandler
+from uniccode.miniapp import MiniApp
 from uniccode.notify import Notifier
 from uniccode.panel import Panel
 from uniccode.sheets_sync import SheetSync
@@ -56,7 +57,7 @@ async def main() -> None:
         await bot.send_message(chat_id, text, parse_mode=None, disable_web_page_preview=True)
 
     notifier = Notifier(sm, cfg, access, ai, send)
-    panel = Panel(sm, cfg, access, ai, notifier) if cfg.PANEL_ENABLED else None
+    panel = Panel(sm, cfg, access, ai, notifier, MiniApp(sm, cfg, access)) if cfg.PANEL_ENABLED else None
     dp = build_dispatcher(sm, cfg, sync, access, panel)
 
     async def assign_missing():

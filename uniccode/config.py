@@ -26,6 +26,10 @@ class UnicSettings(BaseSettings):
 
     UNIC_TYPE_CODE: str = "CA"
     UNIC_START_SEQ: int = 10000000
+    # Umumiy hisoblagich: yangi kodlar raqami butun korxona bo'yicha takrorlanmaydi (bitta 8 xonali seriya -
+    # bitta mahsulot). Birinchi kod bazadagi eng katta raqamdan va UNIC_GLOBAL_START dan keyin boshlanadi.
+    UNIC_GLOBAL_SEQ: bool = True
+    UNIC_GLOBAL_START: int = 0
     UNIC_TZ: str = "Asia/Tashkent"
     # Bitta so'rovda ruxsat etilgan eng ko'p kod soni (xato bilan million kod yasab yubormaslik uchun).
     UNIC_MAX_PER_REQUEST: int = 100000
@@ -60,6 +64,9 @@ class UnicSettings(BaseSettings):
     PANEL_PORT: int = 8090
     PANEL_URL: str = ""          # tashqaridan ochiladigan manzil, masalan http://170.168.6.217:8090
     PANEL_SECRET: str = ""       # sessiya imzosi; bo'sh bo'lsa bot tokenidan hosil qilinadi
+    # Skanerlash Mini App: Telegram faqat https manzilni ochadi, masalan https://kod.taskbot.uz/app
+    MINIAPP_URL: str = ""
+    MINIAPP_AUTH_TTL: int = 86400   # Telegram initData necha soniya amal qiladi
 
     # AI yordamchi (ixtiyoriy): xatolarni tushuntirib Telegram'ga yozadi va kunlik hisobot beradi.
     # Provayder: GEMINI_API_KEY bo'lsa Google Gemini, aks holda ANTHROPIC_API_KEY bo'lsa Claude.

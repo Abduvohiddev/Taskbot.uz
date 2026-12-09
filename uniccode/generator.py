@@ -9,13 +9,14 @@ from datetime import datetime
 from typing import Iterable, List, Optional
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from uniccode.models import UCBatch, UCCode, UCCounter
+from uniccode.models import UCBatch, UCCode, UCCounter, UCSeq
 
 ARTICLE_RE = re.compile(r"^\d{6}$")
+GLOBAL = "global"
 
 
 def normalize_article(value) -> str:
@@ -97,6 +98,33 @@ async def reserve(session: AsyncSession, article: str, n: int, start_seq: int) -
     return int(last) - n + 1
 
 
+async def reserve_global(session: AsyncSession, n: int, start_seq: int) -> int:
+    """Umumiy hisoblagichdan n ta ketma-ket raqam band qiladi va birinchisini qaytaradi.
+    Birinchi marta bazadagi eng katta raqamdan (va start_seq dan) keyin boshlanadi - eski kodlar bilan to'qnashmaydi.
+    UPDATE qatorni qulflaydi: bir vaqtdagi so'rovlar navbat bilan, har biri o'z oralig'ini oladi."""
+    if await session.get(UCSeq, GLOBAL) is None:
+        known = max((await session.execute(select(func.max(UCCode.seq)))).scalar() or 0,
+                    (await session.execute(select(func.max(UCCounter.last_seq)))).scalar() or 0)
+        await session.execute(_insert(session)(UCSeq).values(name=GLOBAL, last_seq=max(known, start_seq - 1))
+                              .on_conflict_do_nothing(index_elements=[UCSeq.name]))
+    stmt = (update(UCSeq).where(UCSeq.name == GLOBAL)
+            .values(last_seq=UCSeq.last_seq + n, updated_at=func.now()).returning(UCSeq.last_seq))
+    last = (await session.execute(stmt)).scalar_one()
+    return int(last) - n + 1
+
+
+async def _bump_counters(session: AsyncSession, last: dict) -> None:
+    """Artikul hisoblagichlarini (/oxirgi uchun) kamida shu raqamgacha ko'taradi."""
+    pg = session.bind.dialect.name == "postgresql"
+    stmt = _insert(session)(UCCounter).values([dict(article=a, last_seq=v) for a, v in sorted(last.items())])
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[UCCounter.article],
+        set_={"last_seq": (func.greatest if pg else func.max)(UCCounter.last_seq, stmt.excluded.last_seq),
+              "updated_at": func.now()},
+    )
+    await session.execute(stmt)
+
+
 async def generate(
     session: AsyncSession,
     items: Iterable[Item],
@@ -110,8 +138,10 @@ async def generate(
     filename: Optional[str] = None,
     batch_note: Optional[str] = None,
     now: Optional[datetime] = None,
+    global_seq: bool = False,
 ) -> BatchResult:
-    """Qatorlar uchun kod yasaydi, bazaga yozadi va commit qiladi."""
+    """Qatorlar uchun kod yasaydi, bazaga yozadi va commit qiladi.
+    global_seq: raqam butun korxona bo'yicha bitta hisoblagichdan (gseq noyob); aks holda har artikulga alohida."""
     items = [it for it in items if it.qty > 0]
     for it in items:
         it.article = normalize_article(it.article)
@@ -130,8 +160,15 @@ async def generate(
     for it in sorted(items, key=lambda x: x.article):  # doim bir xil tartib: deadlock bo'lmaydi
         totals[it.article] = totals.get(it.article, 0) + it.qty
     next_seq = {}
-    for art, n in totals.items():
-        next_seq[art] = await reserve(session, art, n, start_seq)
+    if global_seq:
+        first = await reserve_global(session, sum(totals.values()), start_seq)
+        for art, n in totals.items():
+            next_seq[art] = first
+            first += n
+        await _bump_counters(session, {art: next_seq[art] + n - 1 for art, n in totals.items()})
+    else:
+        for art, n in totals.items():
+            next_seq[art] = await reserve(session, art, n, start_seq)
 
     results: List[ItemResult] = []
     rows = []
@@ -146,7 +183,7 @@ async def generate(
                 code=code, article=it.article, seq=seq, created_at=now,
                 note=it.note if it.note is not None else (it.address or it.series),
                 address=it.address, name=it.name, series=it.series, machine=it.machine,
-                batch_id=batch.id, source="bot", synced=False,
+                batch_id=batch.id, source="bot", synced=False, gseq=seq if global_seq else None,
             ))
         results.append(res)
 

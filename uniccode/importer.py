@@ -12,12 +12,12 @@ from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import openpyxl
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from uniccode.generator import normalize_article
-from uniccode.models import UCBatch, UCCode, UCCounter
+from uniccode.generator import GLOBAL, normalize_article
+from uniccode.models import UCBatch, UCCode, UCCounter, UCSeq
 
 # Eski bazada sana qismi ba'zan 6 xonali (030126) - shuni ham qabul qilamiz.
 CODE_RE = re.compile(r"^(\d{6})([A-Z]{2})(\d{4}|\d{6})(\d{8})$")
@@ -149,6 +149,10 @@ async def import_rows(session: AsyncSession, rows: List[dict], max_seq: Dict[str
             set_={"last_seq": greatest(UCCounter.last_seq, stmt.excluded.last_seq), "updated_at": func.now()},
         )
         await session.execute(stmt)
+    if max_seq:  # umumiy hisoblagich ishga tushgan bo'lsa, import qilingan raqamlardan orqada qolmasin
+        top = max(max_seq.values())
+        await session.execute(update(UCSeq).where(UCSeq.name == GLOBAL, UCSeq.last_seq < top)
+                              .values(last_seq=top, updated_at=func.now()))
     batch.count = inserted
     await session.commit()
     stats.inserted = inserted

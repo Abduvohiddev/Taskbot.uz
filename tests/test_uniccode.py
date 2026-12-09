@@ -682,3 +682,222 @@ def test_transient_network_errors_do_not_alert(tmp_path):
     assert (first, second, third) == (0, 1, 2)
     assert len(sent) == 2 and "KeyError" in sent[0] and "reset" not in sent[0] and "Sleep for" in sent[1]
     assert all(evs.values())
+
+
+# ---------------------------------------------------------------- umumiy hisoblagich, holatlar, Mini App
+
+def _init_data(token, user, auth_date=None, **extra):
+    """Telegram WebApp initData ni imzolab yasaydi (test uchun)."""
+    import hashlib
+    import hmac
+    import json
+    import time
+    from urllib.parse import urlencode
+    data = {"auth_date": str(int(auth_date or time.time())), "query_id": "AAH", "user": json.dumps(user), **extra}
+    check = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+    secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+    data["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    return urlencode(data)
+
+
+def test_migration_adds_status_columns_to_existing_db(tmp_path):
+    """Eski sxemadagi baza: yangi ustunlar qo'shiladi, eski ma'lumot saqlanadi, gseq noyob."""
+    import sqlite3
+    from sqlalchemy.exc import IntegrityError
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE uc_codes (id INTEGER PRIMARY KEY AUTOINCREMENT, code VARCHAR(32) UNIQUE NOT NULL,
+            article VARCHAR(16) NOT NULL, seq BIGINT NOT NULL, created_at DATETIME NOT NULL, note VARCHAR(255),
+            address VARCHAR(64), name VARCHAR(255), series VARCHAR(128), batch_id INTEGER, source VARCHAR(16),
+            synced BOOLEAN NOT NULL DEFAULT 0);
+        CREATE TABLE uc_users (tg_id BIGINT PRIMARY KEY, full_name VARCHAR(128), role VARCHAR(16), dept VARCHAR(16),
+            active BOOLEAN NOT NULL DEFAULT 1, added_by BIGINT, created_at DATETIME);
+        INSERT INTO uc_codes (code, article, seq, created_at, source, synced)
+            VALUES ('844088CA031010000005', '844088', 10000005, '2026-10-03 12:00:00', 'bot', 1);
+        INSERT INTO uc_users (tg_id, full_name, role, active) VALUES (9, 'Eski', 'user', 1);
+    """)
+    con.commit()
+    con.close()
+
+    async def go():
+        engine = make_engine(f"sqlite+aiosqlite:///{db}")
+        await init_db(engine)
+        await init_db(engine)                      # ikkinchi marta ham xatosiz
+        sm = make_sessionmaker(engine)
+        from uniccode.models import UCCode, UCUser
+        async with sm() as s:
+            c = (await s.execute(__import__("sqlalchemy").select(UCCode))).scalar_one()
+            u = await s.get(UCUser, 9)
+            row = (c.code, c.status, c.gseq, u.roles)
+            s.add_all([UCCode(code="A", article="1", seq=1, created_at=NOW, gseq=777),
+                       UCCode(code="B", article="1", seq=2, created_at=NOW, gseq=777)])
+            try:
+                await s.commit()
+                dup_blocked = False
+            except IntegrityError:
+                dup_blocked = True
+        await engine.dispose()
+        return row, dup_blocked
+    row, dup_blocked = run(go())
+    assert row == ("844088CA031010000005", "yasaldi", None, "")
+    assert dup_blocked
+
+
+def test_global_sequence_is_unique_across_articles(tmp_path):
+    from sqlalchemy import func, select
+    from uniccode.models import UCCode, UCCounter, UCSeq
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        async with sm() as s:   # eski (har artikul alohida) kodlar
+            await generator.generate(s, [Item("761018", 3), Item("844088", 2)], now=NOW)
+            await s.execute(__import__("sqlalchemy").update(UCCounter).where(UCCounter.article == "761018")
+                            .values(last_seq=10037697))
+            await s.commit()
+        async with sm() as s:
+            r1 = await generator.generate(s, [Item("899385", 2), Item("844088", 1)], now=NOW, global_seq=True)
+
+        async def one(art):
+            async with sm() as s:
+                return await generator.generate(s, [Item(art, 3)], now=NOW, global_seq=True)
+        rs = await asyncio.gather(*(one(a) for a in ("812087", "812087", "390181", "761018", "844088")))
+        async with sm() as s:
+            g = [r[0] for r in (await s.execute(select(UCCode.gseq).where(UCCode.gseq.is_not(None)))).all()]
+            counter_844 = (await s.get(UCCounter, "844088")).last_seq
+            last_global = (await s.get(UCSeq, "global")).last_seq
+            n_codes = (await s.execute(select(func.count()).select_from(UCCode))).scalar_one()
+        # import umumiy hisoblagichni orqada qoldirmaydi
+        rows = [dict(code="812087CA0310" + "10099999", article="812087", seq=10099999, created_at=NOW,
+                     note=None, source="import", synced=True)]
+        async with sm() as s:
+            await importer.import_rows(s, rows, {"812087": 10099999}, importer.ImportStats())
+            after_import = (await s.get(UCSeq, "global")).last_seq
+        await engine.dispose()
+        return r1, rs, g, counter_844, last_global, n_codes, after_import
+    r1, rs, g, counter_844, last_global, n_codes, after_import = run(go())
+    assert r1.items[1].codes == ["844088CA031010037698"]          # eng katta raqamdan keyin, artikul tartibida
+    assert r1.items[0].codes == ["899385CA031010037699", "899385CA031010037700"]
+    assert len(g) == len(set(g)) == 3 + 15 and max(g) == last_global == 10037715
+    assert counter_844 >= 10037700 and n_codes == 5 + 18
+    assert after_import == 10099999
+
+
+def test_init_data_signature():
+    from uniccode.miniapp import verify_init_data
+    ok = _init_data("123:ABC", {"id": 42, "first_name": "Aziz"})
+    assert verify_init_data(ok, "123:ABC", 3600)["id"] == 42
+    assert verify_init_data(ok, "999:XYZ", 3600) is None                       # boshqa bot tokeni
+    assert verify_init_data(ok.replace("Aziz", "Bobur"), "123:ABC", 3600) is None   # o'zgartirilgan
+    old = _init_data("123:ABC", {"id": 42}, auth_date=1)
+    assert verify_init_data(old, "123:ABC", 3600) is None                      # eskirgan
+    assert verify_init_data("", "123:ABC", 3600) is None
+
+
+def test_scan_flow_duplicates_order_article_and_offline_resend(tmp_path):
+    from sqlalchemy import func, select
+    from uniccode import scan
+    from uniccode.models import UCCode, UCCodeEvent
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        async with sm() as s:
+            old = await generator.generate(s, [Item("844088", 2), Item("812087", 2)], now=NOW)
+            new = await generator.generate(s, [Item("899385", 3, series="T549", name="C-BYD")], now=NOW,
+                                           global_seq=True)
+        a, b, c = new.items[0].codes
+        hexed = a.encode().hex().upper()
+        out = {}
+        async with sm() as s:
+            out["first"] = await scan.apply(s, 10, "tayyor", [
+                {"id": "x1", "text": a, "ts": 1765000000000, "article": "899385"},
+                {"id": "x2", "text": " " + b.lower() + " "},            # bo'sh joy, kichik harf
+                {"id": "x3", "text": c[-8:]},                            # faqat 8 xona (umumiy - noyob)
+                {"id": "x4", "text": "899385CA0310" + "99999999"},       # bazada yo'q
+                {"id": "x5", "text": "salom"},
+                {"id": "x6", "text": old.items[0].codes[0][-8:]},        # eski raqam 2 ta artikulda bor
+                {"id": "x7", "text": old.items[0].codes[1], "article": "899385"},   # boshqa artikul
+            ])
+        async with sm() as s:
+            out["again"] = await scan.apply(s, 11, "tayyor", [{"id": "y1", "text": hexed}])     # boshqa odam, EPC hex
+        async with sm() as s:
+            out["resend"] = await scan.apply(s, 10, "tayyor", [{"id": "x1", "text": a}])       # oflayn qayta yuborish
+        async with sm() as s:
+            out["order"] = await scan.apply(s, 12, "skladda", [{"id": "z1", "text": a}])       # vipusksiz skladga
+        async with sm() as s:   # ikki kishi bir kodni bir vaqtda
+            pass
+
+        async def both(uid, cid):
+            async with sm() as s:
+                return (await scan.apply(s, uid, "tayyor", [{"id": cid, "text": old.items[1].codes[0]}]))[0]["result"]
+        out["race"] = sorted(await asyncio.gather(both(20, "r1"), both(21, "r2")))
+        async with sm() as s:
+            out["events"] = (await s.execute(select(func.count()).select_from(UCCodeEvent))).scalar_one()
+            out["statuses"] = dict((await s.execute(select(UCCode.code, UCCode.status))).all())
+            out["today"] = await scan.counts(s, 10, "tayyor", NOW.replace(year=2000))
+        await engine.dispose()
+        return out, (a, b, c)
+    out, (a, b, c) = run(go())
+    res = {r["id"]: r for r in out["first"]}
+    assert [res[i]["result"] for i in ("x1", "x2", "x3", "x4", "x5", "x6", "x7")] == \
+        ["ok", "ok", "ok", "notfound", "invalid", "ambiguous", "article"]
+    assert res["x1"]["konveyr"] == "T549" and res["x3"]["code"] == c
+    again = out["again"][0]
+    assert again["result"] == "dup" and again["by"] == 10 and again["code"] == a and again["at"]
+    assert out["resend"][0]["result"] == "ok" and out["resend"][0]["message"].startswith("Qabul qilingan")
+    assert out["order"][0]["result"] == "order"
+    assert out["race"] == ["dup", "ok"]
+    assert out["events"] == 4 and out["today"] == 3                 # x1, x2, x3 + poyga g'olibi
+    assert out["statuses"][a] == "tayyor" and list(out["statuses"].values()).count("tayyor") == 4
+
+
+def test_miniapp_http_auth_roles_and_scan(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+    from uniccode.access import Access, SKANER
+    from uniccode.config import UnicSettings
+    from uniccode.miniapp import MiniApp
+    from uniccode.panel import Panel
+
+    cfg = UnicSettings(UNIC_ADMIN_IDS="1", UNIC_BOT_TOKEN="123:ABC", PANEL_URL="http://test")
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        async with sm() as s:
+            res = await generator.generate(s, [Item("899385", 2)], now=NOW, global_seq=True)
+        access = Access(sm, cfg)
+        await access.refresh()
+        su = access.who(1)
+        assert await access.save_user(su, 50, "Aziz", "user", "chexol", [SKANER, "noma'lum"]) == ""
+        assert await access.save_user(su, 51, "Kodchi", "user", "chexol") == ""
+        panel = Panel(sm, cfg, access, None, None, MiniApp(sm, cfg, access))
+        client = TestClient(TestServer(panel.app()))
+        await client.start_server()
+        h = lambda uid: {"X-Init-Data": _init_data("123:ABC", {"id": uid, "first_name": "T"})}
+        out = {}
+        try:
+            r = await client.get("/app")
+            out["page"] = (r.status, "showScanQrPopup" in await r.text())
+            out["dashboard_locked"] = (await client.get("/")).status                  # panel o'zi yopiq qoladi
+            out["no_sig"] = (await client.post("/api/me")).status
+            out["stranger"] = (await client.post("/api/me", headers=h(999))).status
+            out["me"] = await (await client.post("/api/me", headers=h(50))).json()
+            out["me_norole"] = await (await client.post("/api/me", headers=h(51))).json()
+            body = {"action": "tayyor", "items": [{"id": "a1", "text": res.items[0].codes[0], "ts": 1}]}
+            out["norole_scan"] = (await client.post("/api/scan", json=body, headers=h(51))).status
+            out["vipusk"] = (await client.post("/api/scan", json={"action": "vipusk", "items": []},
+                                               headers=h(50))).status
+            out["scan"] = await (await client.post("/api/scan", json=body, headers=h(50))).json()
+            body["items"][0]["id"] = "a2"
+            out["dup"] = await (await client.post("/api/scan", json=body, headers=h(1))).json()   # superadmin
+        finally:
+            await client.close()
+            await engine.dispose()
+        return out
+    out = run(go())
+    assert out["page"] == (200, True) and out["dashboard_locked"] == 401
+    assert out["no_sig"] == 401 and out["stranger"] == 403
+    assert out["me"]["roles"] == ["Skaner (oxirgi etap)"] and [a["key"] for a in out["me"]["actions"]] == ["tayyor"]
+    assert out["me_norole"]["actions"] == [] and out["norole_scan"] == 403 and out["vipusk"] == 400
+    assert out["scan"]["results"][0]["result"] == "ok"
+    d = out["dup"]["results"][0]
+    assert d["result"] == "dup" and d["by_name"] == "Aziz"

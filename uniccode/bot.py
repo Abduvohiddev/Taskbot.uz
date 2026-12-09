@@ -15,7 +15,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+    BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo,
 )
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from uniccode import catalog, dept, excel_out, generator, importer, onec, parsers, seriya
 from uniccode.access import Access
 from uniccode.config import UnicSettings
-from uniccode.models import UCCode, UCCounter
+from uniccode.models import UCCode, UCCounter, UCSeq
 from uniccode.sheets_sync import SheetSync
 
 log = logging.getLogger("uniccode.bot")
@@ -37,7 +37,8 @@ HELP = (
     "Izoh bilan: <code>844088 5 T535</code>\n"
     "<b>/oxirgi 844088</b> — artikulning oxirgi kodlari\n"
     "<b>/fayl 271</b> — 271-to'plam fayllarini qayta olish (yangi kod yasamaydi)\n"
-    "<b>/holat</b> — baza va Google Sheets holati\n\n"
+    "<b>/holat</b> — baza va Google Sheets holati\n"
+    "<b>/skaner</b> — mahsulotlarni skanerlash (Mini App: oxirgi etap)\n\n"
     "<b>Excel fayl yuboring:</b>\n"
     "• 1C sklad hisoboti (Движения товаров) — qaysi qatorlar kerakligini so'rayman\n"
     "• Ro'yxat: <i>Артикул</i>, <i>Кол-во</i> ustunlari (ixtiyoriy: <i>Seria</i>, <i>Адрес</i>, "
@@ -151,7 +152,8 @@ def build_router(sm: async_sessionmaker, cfg: UnicSettings, sync: Optional[Sheet
         try:
             async with sm() as session:
                 res = await generator.generate(
-                    session, items, type_code=cfg.UNIC_TYPE_CODE, start_seq=cfg.UNIC_START_SEQ, tz=cfg.UNIC_TZ,
+                    session, items, type_code=cfg.UNIC_TYPE_CODE, tz=cfg.UNIC_TZ, global_seq=cfg.UNIC_GLOBAL_SEQ,
+                    start_seq=max(cfg.UNIC_START_SEQ, cfg.UNIC_GLOBAL_START),
                     source=source, user_id=u.id, username=getattr(u, "username", None), filename=filename,
                     batch_note=note,
                 )
@@ -188,6 +190,20 @@ def build_router(sm: async_sessionmaker, cfg: UnicSettings, sync: Optional[Sheet
             return
         await m.answer(f"🔐 Panelga kirish (10 daqiqa, bir marta ishlaydi):\n{panel.issue_login(m.from_user.id)}",
                        parse_mode=None, disable_web_page_preview=True)
+
+    @r.message(Command("skaner"))
+    async def skaner(m: Message):
+        who = access.who(m.from_user.id)
+        if not cfg.MINIAPP_URL.startswith("https://"):
+            await m.answer("Skaner hali sozlanmagan: serverda https manzil (MINIAPP_URL) kerak.")
+            return
+        if not who or not (who.is_super or who.roles):
+            await m.answer(f"Sizga skanerlash roli berilmagan. Adminga ID'ingizni yuboring: <code>{m.from_user.id}</code>")
+            return
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="📱 Skanerni ochish", web_app=WebAppInfo(url=cfg.MINIAPP_URL))]])
+        await m.answer("Mahsulotlarni skanerlash. Telefon kamerasi bilan QR kodni o'qing yoki kodni qo'lda kiriting.",
+                       reply_markup=kb)
 
     @r.message(Command("kod"))
     async def kod(m: Message, command: CommandObject, state: FSMContext):
@@ -402,7 +418,8 @@ def build_router(sm: async_sessionmaker, cfg: UnicSettings, sync: Optional[Sheet
         try:
             async with sm() as session:
                 res = await generator.generate(
-                    session, items, type_code=cfg.UNIC_TYPE_CODE, start_seq=cfg.UNIC_START_SEQ, tz=cfg.UNIC_TZ,
+                    session, items, type_code=cfg.UNIC_TYPE_CODE, tz=cfg.UNIC_TZ, global_seq=cfg.UNIC_GLOBAL_SEQ,
+                    start_seq=max(cfg.UNIC_START_SEQ, cfg.UNIC_GLOBAL_START),
                     source="seriya", user_id=u.id, username=getattr(u, "username", None),
                 )
         except ValueError as e:
@@ -489,10 +506,14 @@ def build_router(sm: async_sessionmaker, cfg: UnicSettings, sync: Optional[Sheet
             return
         async with sm() as session:
             last, rows = await generator.last_codes(session, art)
+            gl = await session.get(UCSeq, generator.GLOBAL) if cfg.UNIC_GLOBAL_SEQ else None
         if last is None:
-            await m.answer(f"{art} bazada yo'q. Birinchi kod {cfg.UNIC_START_SEQ} dan boshlanadi.")
+            first = gl.last_seq + 1 if gl else cfg.UNIC_START_SEQ
+            await m.answer(f"{art} bazada yo'q. Birinchi kod {first} dan boshlanadi.")
             return
-        txt = [f"<b>{art}</b>: oxirgi band raqam <code>{last}</code>, keyingisi <code>{last + 1}</code>"]
+        nxt = (f"keyingisi (umumiy hisoblagich) <code>{gl.last_seq + 1}</code>" if gl
+               else f"keyingisi <code>{last + 1}</code>")
+        txt = [f"<b>{art}</b>: oxirgi band raqam <code>{last}</code>, {nxt}"]
         txt += [f"<code>{c}</code>  {generator.to_local(d, cfg.UNIC_TZ):%d.%m.%Y %H:%M}  {n or ''}" for c, d, n in rows]
         await m.answer("\n".join(txt))
 

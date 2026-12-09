@@ -148,6 +148,7 @@ Rollar:
 | Superadmin | `.env` dagi `UNIC_ADMIN_IDS` | Hamma bo'limlar, istalgan foydalanuvchi va bo'lim admini qo'shish, `/import`, `/jadval`, `/katalog_1c` |
 | Bo'lim admini (chexol / polik) | Panel | O'z bo'limi dashboardi, o'z bo'limiga foydalanuvchi qo'shish |
 | Foydalanuvchi | Panel (yoki `UNIC_ALLOWED_IDS`) | Botda kod yasash |
+| Skaner / Vipuskchi / Skladchi | Panel ("Mini App" belgilari, istalgan rolga qo'shimcha) | Mini Appda o'sha bosqichni skanerlash |
 
 AI ixtiyoriy. Odatda Google Gemini: `bash uniccode/deploy/setup_ai.sh` kalitni (aistudio.google.com/apikey) so'raydi,
 tekshiradi va `.env` ga `GEMINI_API_KEY` qilib yozadi; model `GEMINI_MODEL` bo'sh bo'lsa eng yangi barqaror
@@ -155,6 +156,40 @@ tekshiradi va `.env` ga `GEMINI_API_KEY` qilib yozadi; model `GEMINI_MODEL` bo's
 (5 daqiqada ko'pi bilan bir xabar) va har kuni `UNIC_REPORT_HOUR` da kunlik hisobot keladi: superadminga hammasi,
 bo'lim adminiga o'z bo'limi. Claude ishlatilganda xavfsizlik filtri so'rovni rad etsa, server boshqa modelda
 qayta urinadi (`fallbacks: "default"`). Kalit bo'lmasa, xabarnomalar va hisobot AI'siz (faqat raqamlar bilan) ishlaydi.
+
+## Umumiy hisoblagich
+
+`UNIC_GLOBAL_SEQ=true` (sukut bo'yicha) - yangi kodlarning 8 xonali raqami butun korxona bo'yicha bitta
+hisoblagichdan olinadi (`uc_seq` jadvali): bitta raqam - bitta mahsulot. Birinchi kod bazadagi eng katta raqamdan
+(va `UNIC_GLOBAL_START` dan) keyin boshlanadi, eski kodlar o'zgarmaydi. Raqam `uc_codes.gseq` ga ham yoziladi va
+unga UNIQUE indeks qo'yilgan - takror raqam bazaga tushmaydi. Kod formati o'zgarmaydi: `ARTIKUL + CA + KUNOY + SERIYA`.
+
+## Skanerlash Mini App
+
+Har bir kodning hayot yo'li: `yasaldi` (`/kod`) -> `tayyor` (oxirgi etap) -> `vipusk` -> `skladda`. Holat
+`uc_codes.status` da, har bir o'zgarish (kim, qachon, qayerda) `uc_code_events` da. Hozir Mini Appda oxirgi etap
+yoqilgan; vipusk va sklad keyingi bosqichlarda.
+
+- Botda `/skaner` -> "📱 Skanerni ochish". Telefon kamerasi (Telegram'ning o'z QR skaneri, ketma-ket) yoki kodni
+  qo'lda / qo'l skaneri bilan kiritish (Enter). To'liq kod, faqat 8 xonali seriya yoki RFID EPC (hex) taniladi.
+- Ruxsat: panelda foydalanuvchiga "Mini App" rollari belgilanadi - Skaner, Vipuskchi, Skladchi (bir nechtasi bo'lishi
+  mumkin). Superadmin hammasini qila oladi. Kirish Telegram `initData` imzosi bilan (parolsiz).
+- Ogohlantirishlar (ovoz + vibratsiya): allaqachon skanerlangan (kim, qachon), bazada yo'q, boshqa artikul
+  (partiyani birinchi skan belgilaydi), tartib buzilgan. Ikki kishi bitta kodni bir vaqtda skanerlasa - bittasi yoziladi.
+- Internet uzilsa skanlar telefonda navbatda turadi va keyin yuboriladi (qayta yuborilgani ikki marta yozilmaydi).
+
+Telegram Mini App faqat **https** manzilni ochadi. Domen (masalan `kod.taskbot.uz`) A-yozuvini server IP siga
+yo'naltiring, keyin serverda:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Abduvohiddev/Taskbot.uz/claude/gifted-knuth-095ih4/uniccode/deploy/setup_https.sh | bash -s kod.taskbot.uz
+```
+
+Skript nginx + Let's Encrypt sertifikatini sozlaydi, `.env` ga `PANEL_URL=https://...` va `MINIAPP_URL=https://.../app`
+yozadi va botni qayta ko'taradi. 80/443 portlarni Docker konteyner (boshqa saytning proksisi) egallagan bo'lsa,
+skript hech narsani o'zgartirmay to'xtaydi va qaysi konteyner ekanini ko'rsatadi.
+
+`install.sh` har yangilashdan oldin bazaning zaxira nusxasini oladi: `/opt/uniccode/backups/` (oxirgi 10 tasi).
 
 ## Testlar
 

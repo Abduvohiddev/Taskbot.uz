@@ -22,6 +22,17 @@ class UCCounter(UCBase):
     )
 
 
+class UCSeq(UCBase):
+    """Umumiy (butun korxona bo'yicha) hisoblagich: UNIC_GLOBAL_SEQ yoqilganda yangi kodlar shu yerdan raqam oladi."""
+    __tablename__ = "uc_seq"
+
+    name: Mapped[str] = mapped_column(String(16), primary_key=True)
+    last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class UCBatch(UCBase):
     """Bitta so'rov (buyruq yoki fayl) natijasida yasalgan kodlar to'plami."""
     __tablename__ = "uc_batches"
@@ -54,11 +65,37 @@ class UCCode(UCBase):
     source: Mapped[str] = mapped_column(String(16), default="bot")  # bot | import
     synced: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     dept: Mapped[str | None] = mapped_column(String(16))        # chexol | polik (mahsulot vidiga qarab)
+    # Umumiy hisoblagichdan olingan raqam (= seq). Eski kodlarda bo'sh; yangilarida butun korxona bo'yicha noyob.
+    gseq: Mapped[int | None] = mapped_column(BigInteger)
+    # Hayot yo'li: yasaldi -> tayyor -> vipusk -> skladda (uc_code_events da kim, qachon, qayerda).
+    status: Mapped[str] = mapped_column(String(16), default="yasaldi", server_default="yasaldi", nullable=False)
+    status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         Index("ix_uc_codes_article_seq", "article", "seq"),
         Index("ix_uc_codes_unsynced", "synced", "id"),
+        Index("ix_uc_codes_status", "status", "status_at"),
+        Index("ux_uc_codes_gseq", "gseq", unique=True),
     )
+
+
+class UCCodeEvent(UCBase):
+    """Kodning har bir holat o'zgarishi (Mini App skanlari). client_id - telefondagi skan ID si: internet uzilib,
+    skan qayta yuborilsa ikkinchi marta yozilmaydi."""
+    __tablename__ = "uc_code_events"
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    code_id: Mapped[int] = mapped_column(ForeignKey("uc_codes.id", ondelete="CASCADE"), nullable=False)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)       # tayyor | vipusk | skladda
+    status_from: Mapped[str] = mapped_column(String(16), nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)          # server vaqti
+    scanned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))           # telefondagi skan vaqti
+    place: Mapped[str | None] = mapped_column(String(64))                 # sklad / yacheyka
+    batch: Mapped[str | None] = mapped_column(String(64))                 # vipusk partiyasi
+    client_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+
+    __table_args__ = (Index("ix_uc_code_events_code", "code_id", "id"), Index("ix_uc_code_events_at", "at"))
 
 
 class UCProduct(UCBase):
@@ -81,6 +118,7 @@ class UCUser(UCBase):
     tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     full_name: Mapped[str] = mapped_column(String(128), default="")
     role: Mapped[str] = mapped_column(String(16), default="user")   # admin | user
+    roles: Mapped[str] = mapped_column(String(64), default="", server_default="")  # skaner,vipuskchi,skladchi
     dept: Mapped[str | None] = mapped_column(String(16))             # chexol | polik | None (hammasi)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     added_by: Mapped[int | None] = mapped_column(BigInteger)
