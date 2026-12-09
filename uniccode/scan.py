@@ -21,8 +21,8 @@ FLOW = ("yasaldi", "tayyor", "vipusk", "skladda")
 STATUS_NAMES = {"yasaldi": "yasaldi", "tayyor": "tayyor (oxirgi etap)", "vipusk": "vipusk qilingan",
                 "skladda": "skladda"}
 PREV = {"tayyor": "yasaldi", "vipusk": "tayyor", "skladda": "vipusk"}
-# Hozircha Mini Appda faqat oxirgi etap; vipusk va sklad keyingi bosqichlarda yoqiladi.
-ENABLED_ACTIONS = ("tayyor",)
+# Skan bilan bajariladigan amallar (vipusk - partiya bo'yicha, release.py da).
+ENABLED_ACTIONS = ("tayyor", "skladda")
 CODE_RE = re.compile(r"^(\d{6})([A-Z]{2})(\d{4})(\d{8})$")
 SEQ_RE = re.compile(r"^\d{8}$")
 MAX_ITEMS = 200
@@ -32,7 +32,7 @@ MAX_ITEMS = 200
 class Result:
     id: str                      # telefondagi skan ID si
     text: str                    # skanerlangan matn
-    result: str                  # ok | dup | notfound | ambiguous | order | article | invalid
+    result: str                  # ok | ready | dup | notfound | ambiguous | order | article | invalid
     message: str
     code: str = ""
     article: str = ""
@@ -41,6 +41,11 @@ class Result:
     status: str = ""
     by: Optional[int] = None     # dup: kim skanerlagan
     at: str = ""                 # dup: qachon (ISO)
+    place: str = ""              # dup: qayerda (sklad / yacheyka)
+
+
+ERRORS = {"notfound": "Bunday kod bazada yo'q", "invalid": "Bu unikal kod emas",
+          "ambiguous": "Bu raqam bir nechta mahsulotda bor - QR dagi to'liq kodni skanerlang"}
 
 
 def normalize(raw: str) -> str:
@@ -86,6 +91,49 @@ def _scan_time(value) -> Optional[datetime]:
         return None
 
 
+async def _explain(session: AsyncSession, r: Result, code_id: int, status: str, action: str) -> None:
+    """Kod shu amalga o'tolmaydi: allaqachon o'tgan (kim, qachon, qayerda) yoki oldingi bosqich bajarilmagan."""
+    r.status = status
+    if FLOW.index(status) >= FLOW.index(action):
+        ev = await _last_event(session, code_id, action)
+        r.result = "dup"
+        r.by = ev.user_id if ev else None
+        r.at = ev.at.isoformat() if ev and ev.at else ""
+        r.place = (ev.place or "") if ev else ""
+        r.message = "Allaqachon skanerlangan" if status == action else f"Bu kod allaqachon {STATUS_NAMES[status]}"
+    else:
+        r.result = "order"
+        r.message = f"Hali {STATUS_NAMES[PREV[action]]} emas (hozir: {STATUS_NAMES[status]}) - o'tkazib bo'lmaydi"
+
+
+def _fill(r: Result, code: UCCode) -> int:
+    r.code, r.article, r.name, r.konveyr = code.code, code.article, code.name or "", code.series or ""
+    r.status = code.status
+    return code.id
+
+
+async def check(session: AsyncSession, action: str, items: List[dict]) -> List[dict]:
+    """Holatni o'zgartirmasdan tekshiradi (sklad: ro'yxatga qo'shishdan oldin "vipusk qilinganmi?").
+    result: ready - o'tkazish mumkin, yoki apply dagi kabi dup / order / notfound / invalid / ambiguous."""
+    if action not in PREV:
+        raise ValueError(f"Noma'lum amal: {action}")
+    out = []
+    for it in items[:MAX_ITEMS]:
+        raw = str(it.get("text") or "")[:200]
+        r = Result(id=str(it.get("id") or "")[:64], text=raw, result="", message="")
+        code, err = await find(session, normalize(raw))
+        if err:
+            r.result, r.message = err, ERRORS[err]
+        else:
+            code_id = _fill(r, code)
+            if r.status == PREV[action]:
+                r.result, r.message = "ready", "O'tkazishga tayyor"
+            else:
+                await _explain(session, r, code_id, r.status, action)
+        out.append(asdict(r))
+    return out
+
+
 async def apply(session: AsyncSession, user_id: int, action: str, items: List[dict],
                 place: Optional[str] = None, batch: Optional[str] = None) -> List[dict]:
     """items: [{id, text, ts, article}] - article berilsa, kod shu artikulniki bo'lishi shart (partiya nazorati)."""
@@ -103,14 +151,10 @@ async def apply(session: AsyncSession, user_id: int, action: str, items: List[di
             continue
         code, err = await find(session, text)
         if err:
-            r.result = err
-            r.message = {"notfound": "Bunday kod bazada yo'q", "invalid": "Bu unikal kod emas",
-                         "ambiguous": "Bu raqam bir nechta mahsulotda bor - QR dagi to'liq kodni skanerlang"}[err]
+            r.result, r.message = err, ERRORS[err]
             out.append(asdict(r))
             continue
-        # Keyingi rollback ORM obyektini eskirtiradi - kerakli qiymatlar hozir olinadi.
-        code_id, r.status = code.id, code.status
-        r.code, r.article, r.name, r.konveyr = code.code, code.article, code.name or "", code.series or ""
+        code_id = _fill(r, code)    # keyingi rollback ORM obyektini eskirtiradi - qiymatlar hozir olinadi
         want = str(it.get("article") or "").strip()
         if want and want != r.article:
             r.result, r.message = "article", f"Boshqa artikul: {r.article} (partiya {want})"
@@ -135,16 +179,7 @@ async def apply(session: AsyncSession, user_id: int, action: str, items: List[di
             continue
         await session.rollback()
         status = (await session.execute(select(UCCode.status).where(UCCode.id == code_id))).scalar_one()
-        r.status = status
-        if FLOW.index(status) >= FLOW.index(action):
-            ev = await _last_event(session, code_id, action)
-            r.result = "dup"
-            r.by = ev.user_id if ev else None
-            r.at = ev.at.isoformat() if ev and ev.at else ""
-            r.message = "Allaqachon skanerlangan" if status == action else f"Bu kod allaqachon {STATUS_NAMES[status]}"
-        else:
-            r.result = "order"
-            r.message = f"Hali {STATUS_NAMES[prev]} emas (hozir: {STATUS_NAMES[status]}) - o'tkazilmadi"
+        await _explain(session, r, code_id, status, action)
         out.append(asdict(r))
     return out
 

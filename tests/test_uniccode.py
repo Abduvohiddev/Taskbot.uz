@@ -1029,3 +1029,76 @@ def test_release_missing_codes_and_miniapp_vipusk_flow(tmp_path):
     assert [(c, u) for c, _, u in sent] == [(60, f"https://kod.test/app?r={rid}"), (50, None)]
     assert "Konveyr T549: 899385 × 3 dona" in sent[0][1] and "skaner qildi: Aziz" in sent[0][1]
     assert sent[1][1].startswith(f"✅ Vipusk #{rid} qabul qilindi")
+
+
+def test_sklad_check_and_transfer_with_place(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+    from sqlalchemy import select
+    from uniccode import release, scan
+    from uniccode.access import SKLAD, Access
+    from uniccode.config import UnicSettings
+    from uniccode.miniapp import MiniApp
+    from uniccode.models import UCCode, UCCodeEvent
+    from uniccode.panel import Panel
+
+    cfg = UnicSettings(UNIC_ADMIN_IDS="1", UNIC_BOT_TOKEN="123:ABC", PANEL_URL="http://test",
+                       UNIC_SKLADLAR="TM sklad, Chilonzor")
+
+    async def go():
+        engine, sm = await _sm(tmp_path)
+        async with sm() as s:
+            res = await generator.generate(s, [Item("899385", 4, series="T549")], now=NOW, global_seq=True)
+        c = res.items[0].codes
+        async with sm() as s:                      # 3 tasi oxirgi etap, 2 tasi vipusk
+            await scan.apply(s, 10, "tayyor", [{"id": f"t{i}", "text": x} for i, x in enumerate(c[:3])])
+            rel = (await release.create(s, 10))[0]
+        async with sm() as s:                      # partiyadan bittasini chiqarib, qolganini vipusk qilamiz
+            await s.execute(__import__("sqlalchemy").update(UCCode).where(UCCode.code == c[2]).values(release_id=None))
+            await s.commit()
+            await release.finish(s, rel.id, 20)
+        access = Access(sm, cfg)
+        await access.refresh()
+        await access.save_user(access.who(1), 70, "Skladchi", "user", "chexol", [SKLAD])
+        client = TestClient(TestServer(Panel(sm, cfg, access, None, None, MiniApp(sm, cfg, access)).app()))
+        await client.start_server()
+        h = {"X-Init-Data": _init_data("123:ABC", {"id": 70, "first_name": "S"})}
+        out = {}
+        try:
+            out["me"] = await (await client.post("/api/me", headers=h)).json()
+            items = [{"id": f"k{i}", "text": x} for i, x in enumerate(c)] + [{"id": "kx", "text": "TM_2B4"}]
+            out["check"] = (await (await client.post("/api/check", json={"action": "skladda", "items": items},
+                                                     headers=h)).json())["results"]
+            body = {"action": "skladda", "items": items[:3]}
+            out["no_place"] = (await client.post("/api/scan", json=body, headers=h)).status
+            out["bad_sklad"] = (await client.post("/api/scan", json={**body, "place": {"sklad": "Boshqa"}},
+                                                  headers=h)).status
+            out["bad_cell"] = (await client.post("/api/scan", json={**body, "place": {"sklad": "TM sklad",
+                                                                                      "cell": "2B4 ;"}},
+                                                 headers=h)).status
+            ok = {**body, "place": {"sklad": "TM sklad", "cell": "TM_2B4"}}
+            out["scan"] = (await (await client.post("/api/scan", json=ok, headers=h)).json())["results"]
+            again = {"action": "skladda", "place": {"sklad": "Chilonzor"}, "items": [{"id": "z", "text": c[0]}]}
+            out["again"] = (await (await client.post("/api/scan", json=again, headers=h)).json())["results"][0]
+            out["tayyor_forbidden"] = (await client.post("/api/scan", json={"action": "tayyor", "items": []},
+                                                         headers=h)).status
+            async with sm() as s:
+                out["events"] = (await s.execute(select(UCCodeEvent.place).where(UCCodeEvent.action == "skladda"))
+                                 ).scalars().all()
+                out["statuses"] = [(await s.execute(select(UCCode.status).where(UCCode.code == x))).scalar_one()
+                                   for x in c]
+        finally:
+            await client.close()
+            await engine.dispose()
+        return out
+    out = run(go())
+    assert [a["key"] for a in out["me"]["actions"]] == ["skladda"]
+    assert out["me"]["sklads"] == ["TM sklad", "Chilonzor"] and out["me"]["cell_re"]
+    assert [r["result"] for r in out["check"]] == ["ready", "ready", "order", "order", "invalid"]
+    assert "vipusk qilingan emas" in out["check"][2]["message"]
+    assert out["no_place"] == 400 and out["bad_sklad"] == 400 and out["bad_cell"] == 400
+    assert [r["result"] for r in out["scan"]] == ["ok", "ok", "order"]
+    a = out["again"]
+    assert a["result"] == "dup" and a["place"] == "TM sklad / TM_2B4" and a["by_name"] == "Skladchi"
+    assert out["tayyor_forbidden"] == 403
+    assert out["events"] == ["TM sklad / TM_2B4"] * 2
+    assert out["statuses"] == ["skladda", "skladda", "tayyor", "yasaldi"]

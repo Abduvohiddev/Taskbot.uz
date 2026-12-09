@@ -167,8 +167,8 @@ unga UNIQUE indeks qo'yilgan - takror raqam bazaga tushmaydi. Kod formati o'zgar
 ## Skanerlash Mini App
 
 Har bir kodning hayot yo'li: `yasaldi` (`/kod`) -> `tayyor` (oxirgi etap) -> `vipusk` -> `skladda`. Holat
-`uc_codes.status` da, har bir o'zgarish (kim, qachon, qayerda) `uc_code_events` da. Mini Appda oxirgi etap va vipusk
-yoqilgan; sklad keyingi bosqichda.
+`uc_codes.status` da, har bir o'zgarish (kim, qachon, qayerda) `uc_code_events` da. Mini Appda uchala bosqich bor:
+oxirgi etap (skaner), vipusk (vipuskchi), sklad (skladchi).
 
 **Vipusk.** Skaner ishini tugatib "📤 Vipuskka yuborish" ni bosadi: yuborilmagan tayyor kodlari konveyr + artikul
 bo'yicha partiyalarga (`uc_releases`) bo'linadi va shu bo'limning vipuskchilariga bot xabari ketadi
@@ -177,6 +177,13 @@ bo'lsa - superadminlarga. Vipuskchi Mini Appda partiyani ko'radi: kodlari, yetis
 yasalgan so'rovdagi, hali oxirgi etapdan o'tmagan kodlar), xohlasa mahsulotlarni skanerlab tekshiradi (tekshirilmagan
 va ortiqcha kodlar). "✅ Vipusk" - kodlar `vipusk` holatiga o'tadi va skanerga xabar ketadi; "↩️ Qaytarish" (sabab
 bilan) - partiya yopiladi, kodlar tayyor holicha skanerga qaytadi. Ikki vipuskchi bir vaqtda bossa - bir marta yoziladi.
+
+**Sklad.** Skladchi skladni tanlaydi (`UNIC_SKLADLAR`, vergul bilan) va yacheyka QR ini skanerlaydi (matni
+`UNIC_CELL_RE` ga mos: `TM_2B4`, `S_TM-Transit`); keyingi mahsulotlar shu yacheykaga yoziladi, yangi yacheyka QR i
+uni almashtiradi. Har bir mahsulot darhol tekshiriladi (o'zgartirmasdan): vipusk qilinmagan, allaqachon skladda
+(qaysi yacheykada, kim), bazada yo'q - ogohlantirish. "📦 Skladga o'tkazish" faqat tayyorlarini o'tkazadi
+(`vipusk` -> `skladda`, joyi `TM sklad / TM_2B4` ko'rinishida voqeaga yoziladi). Ro'yxat telefonda saqlanadi -
+internet uzilsa keyin o'tkaziladi.
 
 - Botda `/skaner` -> "📱 Skanerni ochish". Telefon kamerasi (Telegram'ning o'z QR skaneri, ketma-ket) yoki kodni
   qo'lda / qo'l skaneri bilan kiritish (Enter). To'liq kod, faqat 8 xonali seriya yoki RFID EPC (hex) taniladi.

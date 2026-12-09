@@ -1,5 +1,5 @@
 """
-Telegram Mini App: mahsulotlarni skanerlash (oxirgi etap) va vipusk.
+Telegram Mini App: mahsulotlarni skanerlash (oxirgi etap), vipusk va skladga o'tkazish.
 
 Sahifa /app, API /api/*. Kirish Telegram initData imzosi bilan (bot tokenidan hosil qilingan kalit) - parol yo'q,
 foydalanuvchi kimligini Telegram kafolatlaydi; ruxsat esa paneldagi ish rollaridan (skaner, vipuskchi, skladchi).
@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Iterable, Optional
@@ -25,7 +26,7 @@ from uniccode.config import UnicSettings
 
 log = logging.getLogger("uniccode.miniapp")
 ACTION_NAMES = {"tayyor": "Oxirgi etap", "vipusk": "Vipusk", "skladda": "Skladga o'tkazish"}
-TABS = ("tayyor", "vipusk")          # Mini Appdagi bo'limlar (sklad - 4-bosqichda)
+TABS = ("tayyor", "vipusk", "skladda")          # Mini Appdagi bo'limlar
 Send = Callable[[int, str, Optional[str]], Awaitable[None]]
 
 
@@ -62,6 +63,7 @@ class MiniApp:
 
     def routes(self):
         return [web.get("/app", self.page), web.post("/api/me", self.me), web.post("/api/scan", self.scan),
+                web.post("/api/check", self.check),
                 web.post("/api/release/create", self.release_create), web.post("/api/releases", self.releases),
                 web.post("/api/release", self.release_get), web.post("/api/release/finish", self.release_finish),
                 web.post("/api/release/return", self.release_return)]
@@ -138,8 +140,33 @@ class MiniApp:
             "id": who.tg_id, "name": who.name or user.get("first_name", ""), "role": ROLE_NAMES.get(who.role, who.role),
             "roles": [WORK_ROLES[r] for r in WORK_ROLES if r in who.roles] or (["Hammasi"] if who.is_super else []),
             "actions": [{"key": a, "name": ACTION_NAMES[a], "today": done[a]} for a in actions],
-            "unsent": unsent, "pending": pending,
+            "unsent": unsent, "pending": pending, "sklads": self.cfg.sklads, "cell_re": self.cfg.UNIC_CELL_RE,
         })
+
+    def _place(self, body: dict) -> str:
+        """Sklad bosqichi: qayerga - 'TM sklad / TM_2B4'. Sklad ro'yxatdan, yacheyka (ixtiyoriy) QR formatida."""
+        p = body.get("place") if isinstance(body.get("place"), dict) else {}
+        sklad, cell = str(p.get("sklad") or "").strip(), str(p.get("cell") or "").strip()
+        if not sklad or (self.cfg.sklads and sklad not in self.cfg.sklads):
+            raise _json_error(web.HTTPBadRequest, "Skladni tanlang")
+        if cell and not re.fullmatch(self.cfg.UNIC_CELL_RE, cell):
+            raise _json_error(web.HTTPBadRequest, f"Yacheyka nomi noto'g'ri: {cell}")
+        return f"{sklad} / {cell}" if cell else sklad
+
+    async def check(self, request):
+        """O'zgartirmasdan tekshirish (sklad ro'yxatiga qo'shishdan oldin)."""
+        user, who = self._user(request)
+        body = await self._body(request)
+        action = body.get("action")
+        if action not in scan.ENABLED_ACTIONS:
+            raise _json_error(web.HTTPBadRequest, "Bu amal hozircha yoqilmagan")
+        self._need(who, action)
+        async with self.sm() as s:
+            res = await scan.check(s, action, [i for i in body.get("items") or [] if isinstance(i, dict)])
+        for r in res:
+            if r["by"]:
+                r["by_name"] = self._name(r["by"])
+        return web.json_response({"results": res})
 
     async def scan(self, request):
         user, who = self._user(request)
@@ -148,10 +175,13 @@ class MiniApp:
         if action not in scan.ENABLED_ACTIONS:
             raise _json_error(web.HTTPBadRequest, "Bu amal hozircha yoqilmagan")
         self._need(who, action)
+        place = self._place(body) if action == "skladda" else None
         items = [i for i in body.get("items") or [] if isinstance(i, dict)]
+        if action == "skladda":
+            items = [{**i, "article": ""} for i in items]          # skladga turli artikul keladi
         async with self.sm() as s:
-            res = await scan.apply(s, who.tg_id, action, items)
-            unsent = await release.unsent(s, who.tg_id)
+            res = await scan.apply(s, who.tg_id, action, items, place=place)
+            unsent = await release.unsent(s, who.tg_id) if who.can("tayyor") else 0
         for r in res:
             if r["by"]:
                 r["by_name"] = self._name(r["by"])
@@ -261,6 +291,9 @@ h4{margin:16px 0 6px;font-size:14px}.chip{font-size:11px;padding:1px 7px;border-
 .chip.kutilmoqda{color:var(--warn)}.chip.vipusk{color:var(--ok)}.chip.qaytarildi{color:var(--bad)}
 .codes{display:flex;flex-wrap:wrap;gap:4px}.codes span{font:12px ui-monospace,Menlo,monospace;padding:2px 6px;border-radius:6px;background:var(--card)}
 .codes span.v{background:var(--ok);color:#fff}.codes span.x{background:var(--bad);color:#fff}
+select{font:inherit;padding:8px;border-radius:10px;border:1px solid var(--card);background:var(--bg);color:var(--fg);max-width:170px}
+.place{display:grid;grid-template-columns:1fr 1fr;gap:8px;background:var(--card);border-radius:12px;padding:10px 12px}.place b{font-size:17px}
+.it.done{border-color:var(--ok);opacity:.8}.it.ready{border-color:var(--acc)}.it.checking,.it.offline{border-color:var(--muted)}
 .err{background:var(--bad);color:#fff;padding:10px;border-radius:12px;margin:10px 0}.note{background:var(--card);padding:10px;border-radius:12px;margin:10px 0}.hide{display:none}
 </style></head><body><div id="flash" class="flash"></div><main>
 <div class="top"><div><b id="who">…</b><div class="muted" id="roles"></div></div><span id="net" class="net on">onlayn</span></div>
@@ -296,6 +329,17 @@ h4{margin:16px 0 6px;font-size:14px}.chip{font-size:11px;padding:1px 7px;border-
     <div id="r_left_box" class="hide"><h4>Tekshirilmagan</h4><div class="codes" id="r_left"></div></div>
     <div id="r_missing_box" class="hide"><h4>Yetishmayotgan — partiyaning oxirgi etapdan o'tmagan kodlari</h4><div class="codes" id="r_missing"></div></div>
     <h4>Partiya kodlari</h4><div class="codes" id="r_codes"></div>
+  </div>
+  <div id="skladView" class="hide">
+    <div class="place"><div><div class="muted">Sklad</div><select id="sklad"></select></div>
+      <div><div class="muted">Yacheyka</div><b id="cell">—</b><div class="muted">yacheyka QR ini skanerlang</div></div></div>
+    <button class="big" id="scam">📷 Skanerlash (yacheyka va mahsulot)</button>
+    <form class="row" id="sform"><input id="sinp" autocomplete="off" placeholder="Kod yoki yacheyka (TM_2B4) + Enter"><button>OK</button></form>
+    <div class="kpis"><div class="kpi"><b id="s_ready">0</b><span>o'tkazishga</span></div><div class="kpi warn"><b id="s_warn">0</b><span>vipusksiz/takror</span></div>
+      <div class="kpi bad"><b id="s_bad">0</b><span>xato</span></div><div class="kpi ok"><b id="s_done">0</b><span>o'tkazildi</span></div></div>
+    <button class="big ok" id="transfer">📦 Skladga o'tkazish</button>
+    <button class="link" id="sclear">Ro'yxatni tozalash</button>
+    <div class="list" id="slist"></div>
   </div>
 </div></main>
 <script>
@@ -355,6 +399,7 @@ function render() {
 function add(text) {
   text = String(text || "").trim(); if (!text) return;
   if (tab === "vipusk") return verify(text);
+  if (tab === "skladda") return skAdd(text);
   const now = Date.now();
   if (last[text] && now - last[text] < 3000) return;          // kamera bir QR ni ketma-ket o'qiydi
   last[text] = now;
@@ -467,8 +512,79 @@ $("rform").onsubmit = async e => {
 };
 $("back").onclick = () => { show("relList"); loadList(); };
 
+// ---------------------------------------------------------------- sklad
+const SK = "uc_sklad_v1";
+let sk = load(SK, {sklad: "", cell: "", items: []});
+const isProduct = t => /^\d{6}[A-Z]{2}\d{12}$/i.test(t) || /^\d{8}$/.test(t) || /^[0-9A-F]{40}$/i.test(t);
+const skSave = () => save(SK, sk);
+function skRender() {
+  $("cell").textContent = sk.cell || "—";
+  const it = sk.items, cnt = st => it.filter(x => st.includes(x.result)).length;
+  $("s_ready").textContent = cnt(["ready", "offline", "checking"]); $("s_warn").textContent = cnt(["dup", "order"]);
+  $("s_bad").textContent = cnt(["notfound", "invalid", "ambiguous"]); $("s_done").textContent = cnt(["done"]);
+  const n = cnt(["ready", "offline"]); const b = $("transfer"); b.disabled = !n;
+  b.textContent = "📦 Skladga o'tkazish" + (n ? ` (${n} ta)` : "");
+  $("slist").innerHTML = it.slice().reverse().slice(0, 100).map(x => {
+    let when = x.by_name ? ` · ${esc(x.by_name)}${x.at ? ", " + new Date(x.at).toLocaleString("uz") : ""}${x.place ? " · " + esc(x.place) : ""}` : "";
+    return `<div class="it ${esc(x.result)}"><div class="c">${esc(x.code || x.text)}</div>
+      <div class="m">${esc(x.message)}${when}</div><div class="n">${esc(x.sklad)}${x.cell ? " / " + esc(x.cell) : ""}${x.name ? " · " + esc(x.article) + " · " + esc(x.name) : ""}</div></div>`;
+  }).join("");
+}
+async function skCheck(list) {
+  try {
+    const j = await api("/api/check", {action: "skladda", items: list.map(x => ({id: x.id, text: x.text}))}); setNet(true);
+    for (const r of j.results) { const x = sk.items.find(i => i.id === r.id); if (x) Object.assign(x, r, {id: x.id, text: x.text}); }
+    const last = j.results[j.results.length - 1]; if (last) feedback(last.result === "ready" ? "ok" : last.result);
+  } catch (e) {
+    if (e.status === 401 || e.status === 403) fatal(e.message);
+    else { setNet(false); list.forEach(x => { x.result = "offline"; x.message = "Tekshirilmadi (oflayn) — o'tkazishda tekshiriladi"; }); }
+  }
+  skSave(); skRender();
+}
+function skAdd(text) {
+  if (!isProduct(text.replace(/\s+/g, "")) && new RegExp(me.cell_re).test(text)) {      // yacheyka QR
+    sk.cell = text; skSave(); skRender(); note("Yacheyka: " + text); beep(true); return;
+  }
+  const t = norm(text);
+  if (sk.items.some(x => norm(x.text) === t && x.result !== "done")) { feedback("dup"); return; }
+  if (!sk.sklad) { note("Avval skladni tanlang", true); return; }
+  const x = {id: uid(), text: t, sklad: sk.sklad, cell: sk.cell, result: "checking", message: "Tekshirilmoqda…"};
+  sk.items.push(x); skSave(); skRender(); skCheck([x]);
+}
+$("transfer").onclick = async () => {
+  const go = sk.items.filter(x => ["ready", "offline"].includes(x.result));
+  const noCell = go.filter(x => !x.cell).length;
+  if (!(await confirmBox(`${go.length} ta mahsulot skladga o'tkazilsinmi?` + (noCell ? `\n${noCell} tasida yacheyka ko'rsatilmagan.` : "")))) return;
+  const groups = {};
+  go.forEach(x => (groups[x.sklad + "\u0001" + x.cell] = groups[x.sklad + "\u0001" + x.cell] || []).push(x));
+  let ok = 0, bad = 0;
+  try {
+    for (const k in groups) {
+      const [sklad, cell] = k.split("\u0001"), part = groups[k];
+      const j = await api("/api/scan", {action: "skladda", place: {sklad, cell}, items: part.map(x => ({id: x.id, text: x.text, ts: Date.now()}))});
+      setNet(true);
+      for (const r of j.results) {
+        const x = sk.items.find(i => i.id === r.id); if (!x) continue;
+        Object.assign(x, r, {id: x.id, text: x.text});
+        if (r.result === "ok") { x.result = "done"; x.message = "Skladga o'tkazildi"; ok++; } else bad++;
+      }
+    }
+    const a = me.actions.find(x => x.key === "skladda"); if (a) a.today += ok;
+    note(`📦 ${ok} ta skladga o'tkazildi` + (bad ? `, ${bad} tasi o'tmadi (ro'yxatda sababi)` : ""), bad > 0);
+    feedback(bad ? "dup" : "ok");
+  } catch (e) { if (e.status === 401 || e.status === 403) fatal(e.message); else { setNet(false); note(e.message + " — internet qaytganda qayta bosing", true); } }
+  skSave(); tabs(); skRender();
+};
+$("sclear").onclick = async () => {
+  if (!sk.items.length || !(await confirmBox("Ro'yxat tozalansinmi? (o'tkazilmaganlari ham o'chadi)"))) return;
+  sk.items = []; skSave(); skRender();
+};
+$("sklad").onchange = () => { sk.sklad = $("sklad").value; skSave(); };
+$("sform").onsubmit = e => { e.preventDefault(); const v = $("sinp").value.trim(); if (v) skAdd(v); $("sinp").value = ""; $("sinp").focus(); };
+$("scam").onclick = () => camera();
+
 // ---------------------------------------------------------------- umumiy
-function show(id) { ["scanView", "relList", "relView"].forEach(v => $(v).classList.toggle("hide", v !== id)); }
+function show(id) { ["scanView", "relList", "relView", "skladView"].forEach(v => $(v).classList.toggle("hide", v !== id)); }
 function setNet(on) { const n = $("net"); n.className = "net " + (on ? "on" : "off"); n.textContent = on ? "onlayn" : "oflayn — saqlanmoqda"; }
 function fatal(msg) { const f = $("fatal"); f.textContent = msg; f.classList.remove("hide"); }
 function tabs() {
@@ -476,8 +592,18 @@ function tabs() {
     a.key === "vipusk" && me.pending ? `<span class="dot">${me.pending}</span>` : ""}</button>`).join("");
   $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => select(b.dataset.k));
   const a = me.actions.find(x => x.key === "tayyor"); $("today").textContent = a ? `Bugun siz: ${a.today} ta (serverda)` : "";
+  const b = me.actions.find(x => x.key === "skladda");
+  if (b) $("sclear").textContent = `Ro'yxatni tozalash · bugun skladga: ${b.today} ta`;
 }
-function select(k) { tab = k; tabs(); if (k === "vipusk") { show("relList"); loadList(); } else { show("scanView"); render(); } }
+function select(k) {
+  tab = k; tabs();
+  if (k === "vipusk") { show("relList"); loadList(); }
+  else if (k === "skladda") {
+    $("sklad").innerHTML = me.sklads.map(x => `<option ${x === sk.sklad ? "selected" : ""}>${esc(x)}</option>`).join("");
+    if (!me.sklads.includes(sk.sklad)) { sk.sklad = me.sklads[0] || ""; skSave(); }
+    show("skladView"); skRender();
+  } else { show("scanView"); render(); }
+}
 $("form").onsubmit = e => { e.preventDefault(); add($("inp").value); $("inp").value = ""; $("inp").focus(); };
 $("vform").onsubmit = e => { e.preventDefault(); verify($("vinp").value); $("vinp").value = ""; $("vinp").focus(); };
 $("newparty").onclick = () => { delete party.tayyor; save(PARTY, party); render(); };
@@ -492,7 +618,7 @@ window.addEventListener("online", flush); setInterval(flush, 5000);
   if (!initData) { fatal("Bu sahifani Telegram botdagi \"📱 Skaner\" tugmasi orqali oching."); return; }
   try { me = await api("/api/me"); } catch (e) { fatal(e.message); return; }
   $("who").textContent = me.name; $("roles").textContent = me.role + (me.roles.length ? " · " + me.roles.join(", ") : "");
-  if (!me.actions.length) { fatal("Sizga skanerlash roli berilmagan. Admin panelda \"Skaner\" yoki \"Vipuskchi\" rolini so'rang."); return; }
+  if (!me.actions.length) { fatal("Sizga Mini App roli berilmagan. Admin panelda \"Skaner\", \"Vipuskchi\" yoki \"Skladchi\" rolini so'rang."); return; }
   $("app").classList.remove("hide");
   const canV = me.actions.some(a => a.key === "vipusk");
   select(startRel && canV ? "vipusk" : me.actions[0].key);

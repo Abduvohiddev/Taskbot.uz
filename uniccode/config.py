@@ -67,6 +67,9 @@ class UnicSettings(BaseSettings):
     # Skanerlash Mini App: Telegram faqat https manzilni ochadi, masalan https://kod.taskbot.uz/app
     MINIAPP_URL: str = ""
     MINIAPP_AUTH_TTL: int = 86400   # Telegram initData necha soniya amal qiladi
+    # Sklad bosqichi: skladlar ro'yxati (vergul bilan) va yacheyka QR matni (masalan TM_2B4, S_TM-Transit)
+    UNIC_SKLADLAR: str = "TM sklad"
+    UNIC_CELL_RE: str = r"^[A-Za-z]{1,5}_[A-Za-z0-9][A-Za-z0-9_-]{0,24}$"
 
     # AI yordamchi (ixtiyoriy): xatolarni tushuntirib Telegram'ga yozadi va kunlik hisobot beradi.
     # Provayder: GEMINI_API_KEY bo'lsa Google Gemini, aks holda ANTHROPIC_API_KEY bo'lsa Claude.
@@ -88,6 +91,10 @@ class UnicSettings(BaseSettings):
     @property
     def allowed_ids(self) -> Set[int]:
         return set(_ids(self.UNIC_ALLOWED_IDS)) | self.admin_ids
+
+    @property
+    def sklads(self) -> List[str]:
+        return [x.strip() for x in self.UNIC_SKLADLAR.split(",") if x.strip()]
 
     @property
     def onec_user(self) -> str:
